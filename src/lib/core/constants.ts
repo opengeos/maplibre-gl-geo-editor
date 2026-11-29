@@ -37,6 +37,7 @@ export const DEFAULT_EDIT_MODES: EditMode[] = [
   "union",
   "difference",
   "simplify",
+  "delete_ring",
   "lasso",
 ];
 
@@ -51,6 +52,7 @@ export const ADVANCED_EDIT_MODES: EditMode[] = [
   "union",
   "difference",
   "simplify",
+  "delete_ring",
   "lasso",
 ];
 

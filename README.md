@@ -37,6 +37,7 @@ A powerful MapLibre GL plugin for creating and editing geometries. Extends the f
 - **Union** - Merge multiple polygons into one
 - **Difference** - Subtract one polygon from another
 - **Simplify** - Reduce vertices using Douglas-Peucker algorithm
+- **Delete Ring** - Click inside a polygon hole to remove that interior ring
 - **Lasso** - Select multiple features by drawing a polygon (supports union/difference/drag)
 - **Reset** - Clear selection and disable active tools (toolbar button)
 
@@ -242,7 +243,7 @@ map.on('load', () => {
       drawModes: ['polygon', 'line', 'rectangle', 'circle', 'marker', 'freehand'],
       editModes: [
         'select', 'drag', 'change', 'rotate', 'cut', 'delete',
-        'scale', 'copy', 'split', 'union', 'difference', 'simplify', 'lasso'
+        'scale', 'copy', 'split', 'union', 'difference', 'simplify', 'delete_ring', 'lasso'
       ],
       showFeatureProperties: true,  // Show popup with properties on selection
       fitBoundsOnLoad: true,        // Auto-zoom to extent when loading GeoJSON
@@ -514,6 +515,10 @@ map.getContainer().addEventListener('gm:split', (e) => {
 
 map.getContainer().addEventListener('gm:simplify', (e) => {
   console.log('Simplify result:', e.detail);
+});
+
+map.getContainer().addEventListener('gm:deletering', (e) => {
+  console.log('Removed ring:', e.detail.ringIndex, e.detail.result);
 });
 
 map.getContainer().addEventListener('gm:lassoend', (e) => {

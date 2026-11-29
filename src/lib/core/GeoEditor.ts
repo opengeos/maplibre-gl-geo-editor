@@ -69,6 +69,7 @@ import {
   LassoFeature,
   SplitFeature,
   FreehandFeature,
+  DeleteRingFeature,
 } from "../features";
 import { getPolygonFeatures } from "../utils/selectionUtils";
 import { isPolygon, isLine } from "../utils/geometryUtils";
@@ -98,6 +99,7 @@ export class GeoEditor implements IControl {
   private lassoFeature: LassoFeature;
   private splitFeature: SplitFeature;
   private freehandFeature: FreehandFeature;
+  private deleteRingFeature: DeleteRingFeature;
 
   // Event listeners
   private boundKeyHandler: ((e: KeyboardEvent) => void) | null = null;
@@ -217,6 +219,7 @@ export class GeoEditor implements IControl {
     this.lassoFeature = new LassoFeature();
     this.splitFeature = new SplitFeature();
     this.freehandFeature = new FreehandFeature();
+    this.deleteRingFeature = new DeleteRingFeature();
 
     // Initialize history manager if enabled
     if (this.options.enableHistory !== false) {
@@ -402,6 +405,10 @@ export class GeoEditor implements IControl {
    */
   private setupSelectionHandler(): void {
     this.boundClickHandler = (e: MapMouseEvent) => {
+      if (this.state.activeEditMode === "delete_ring") {
+        this.deleteRingAt(e.lngLat);
+        return;
+      }
       // Handle both select mode and pending operation mode (union/difference)
       if (!this.isSelectMode && !this.pendingOperation) {
         return;
@@ -1763,10 +1770,96 @@ export class GeoEditor implements IControl {
       case "simplify":
         this.executeSimplify();
         break;
+      case "delete_ring":
+        this.enableDeleteRingMode();
+        break;
       case "lasso":
         this.enableLassoMode();
         break;
     }
+  }
+
+  /**
+   * Enable delete-ring mode: each click inside a polygon hole removes it.
+   */
+  private enableDeleteRingMode(): void {
+    this.map.getCanvas().style.cursor = "crosshair";
+  }
+
+  /**
+   * Remove the interior ring (hole) under a click, if any. The innermost hole
+   * containing the click wins; a click just on a hole's edge also counts.
+   *
+   * @param lngLat - The clicked map position.
+   * @returns true when a ring was removed.
+   */
+  private deleteRingAt(lngLat: { lng: number; lat: number }): boolean {
+    if (!this.geoman) return false;
+
+    const point: Position = [lngLat.lng, lngLat.lat];
+    const toleranceKm = this.getClickToleranceKm();
+    type RingTarget = {
+      feature: Feature;
+      geomanData: GeomanFeatureData;
+      polygonIndex: number;
+      ringIndex: number;
+      area: number;
+    };
+    // Typed through `as` so TS does not narrow it to `null` past the closure.
+    let hit = null as RingTarget | null;
+
+    try {
+      this.geoman.features.forEach((fd) => {
+        const feature = fd ? this.getGeomanFeature(fd) : null;
+        if (!feature?.geometry) return;
+        const ring = this.deleteRingFeature.findRingAt(
+          feature,
+          point,
+          toleranceKm,
+        );
+        if (ring && (!hit || ring.area < hit.area)) {
+          hit = { feature, geomanData: fd, ...ring };
+        }
+      });
+    } catch {
+      return false;
+    }
+    if (!hit) return false;
+
+    const { feature: original, geomanData, polygonIndex, ringIndex } = hit;
+    const updated = this.deleteRingFeature.deleteRing(original, {
+      polygonIndex,
+      ringIndex,
+    });
+    if (!updated) return false;
+
+    if (geomanData.updateGeometry) {
+      geomanData.updateGeometry(updated.geometry);
+    } else if (geomanData.updateGeoJsonGeometry) {
+      geomanData.updateGeoJsonGeometry(updated.geometry);
+    } else {
+      return false;
+    }
+
+    // Keep a selected copy of this feature in sync with its new geometry.
+    const updatedId = this.getGeomanIdFromFeature(original);
+    this.state.selectedFeatures = this.state.selectedFeatures.map((sel) =>
+      updatedId && this.getGeomanIdFromFeature(sel.feature) === updatedId
+        ? { ...sel, feature: updated, geomanData }
+        : sel,
+    );
+    this.updateSelectionHighlight();
+
+    this.recordEditOperation(original, updated);
+    this.options.onFeatureEdit?.(updated, original);
+    this.lastEditedFeature = updated;
+    this.emitEvent("gm:deletering", {
+      result: updated,
+      original,
+      polygonIndex,
+      ringIndex,
+    });
+    return true;
   }
 
   /**
@@ -4121,6 +4214,7 @@ export class GeoEditor implements IControl {
       union: "Union (select 2+ polygons)",
       difference: "Difference (select 2+ polygons)",
       simplify: "Simplify",
+      delete_ring: "Delete Ring (click a hole)",
       lasso: "Lasso Select",
     };
     return labels[mode] || mode;
@@ -4164,6 +4258,8 @@ export class GeoEditor implements IControl {
         '<svg viewBox="0 0 24 24" width="18" height="18"><rect x="4" y="4" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2"/><rect x="10" y="10" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2"/><path d="M13 7h6v2h-6z" fill="currentColor"/></svg>',
       simplify:
         '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M4 17l5-5 3 3 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 6h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+      delete_ring:
+        '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M3 3h18v18H3z" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 8h8v8H8z" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="2 2"/><path d="M10 10l4 4m0-4l-4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
       lasso:
         '<svg viewBox="0 0 24 24" width="18" height="18"><ellipse cx="12" cy="10" rx="8" ry="6" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="4 2"/><circle cx="12" cy="18" r="3" fill="currentColor"/></svg>',
       freehand:
