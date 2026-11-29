@@ -48,6 +48,7 @@ export type EditMode =
   | "union"
   | "difference"
   | "simplify"
+  | "delete_ring"
   | "lasso";
 
 export type HelperMode = "snapping" | "topology" | "measurements";
@@ -327,6 +328,17 @@ export interface DifferenceResult {
   error?: string;
 }
 
+export interface DeleteRingResult {
+  /** Feature with the ring removed */
+  result: Feature;
+  /** Feature before the ring was removed */
+  original: Feature;
+  /** Index of the polygon part the ring belonged to (0 for a Polygon) */
+  polygonIndex: number;
+  /** Index of the removed ring within its polygon part (always >= 1) */
+  ringIndex: number;
+}
+
 export interface SimplifyResult {
   /** Simplified feature */
   result: Feature;
@@ -418,6 +430,7 @@ export interface GeoEditorEventMap {
   "gm:union": UnionResult;
   "gm:difference": DifferenceResult;
   "gm:simplify": SimplifyResult;
+  "gm:deletering": DeleteRingResult;
   "gm:lassostart": Record<string, never>;
   "gm:lassoend": LassoResult;
   "gm:selectionchange": { features: Feature[] };

@@ -27,6 +27,7 @@ export type {
   UnionResult,
   DifferenceResult,
   SimplifyResult,
+  DeleteRingResult,
   LassoResult,
   GeoJsonLoadResult,
   GeoJsonSaveResult,
@@ -50,6 +51,7 @@ export type {
 } from "./lib/core/types";
 
 // Feature exports
+export type { RingLocation } from "./lib/features/DeleteRingFeature";
 export {
   CopyFeature,
   SimplifyFeature,
@@ -58,6 +60,7 @@ export {
   ScaleFeature,
   LassoFeature,
   SplitFeature,
+  DeleteRingFeature,
 } from "./lib/features";
 
 // Utility exports
