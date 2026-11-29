@@ -87,6 +87,27 @@ describe("DeleteRingFeature", () => {
       });
     });
 
+    it("does not target a hole when the click is on a filled island in it", () => {
+      const multi: Feature<MultiPolygon> = {
+        type: "Feature",
+        properties: {},
+        geometry: {
+          type: "MultiPolygon",
+          coordinates: [
+            [box(0, 0, 20, 20), box(2, 2, 18, 18)],
+            [box(5, 5, 15, 15), box(9, 9, 11, 11)],
+          ],
+        },
+      };
+      // [6, 6] is on the island's fill, inside the first part's hole.
+      expect(tool.findRingAt(multi, [6, 6])).toBeNull();
+      // [3, 3] is in the first part's hole but off the island.
+      expect(tool.findRingAt(multi, [3, 3])).toMatchObject({
+        polygonIndex: 0,
+        ringIndex: 1,
+      });
+    });
+
     it("returns null for geometries without holes", () => {
       const line: Feature = {
         type: "Feature",

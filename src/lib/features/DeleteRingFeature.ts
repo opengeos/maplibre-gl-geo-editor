@@ -22,7 +22,8 @@ export class DeleteRingFeature {
    * Find the interior ring of a feature that a clicked point targets.
    *
    * A ring is targeted when the point falls inside it (that is, inside the
-   * hole) or lies within `toleranceKm` of its boundary. When several rings
+   * hole, and not on a filled part of the feature such as an island inside
+   * that hole) or lies within `toleranceKm` of its boundary. When several rings
    * qualify, the smallest one wins so the innermost hole is picked.
    *
    * @param feature - A Polygon or MultiPolygon feature.
@@ -40,6 +41,18 @@ export class DeleteRingFeature {
     if (!polygons) return null;
 
     const clicked = turf.point([point[0], point[1]]);
+    // A click on filled area (e.g. an island part sitting inside another
+    // part's hole) must not delete the hole around it, so containment only
+    // counts when the point is not on the feature itself.
+    let onFill = false;
+    try {
+      onFill = turf.booleanPointInPolygon(
+        clicked,
+        feature as Feature<Polygon | MultiPolygon>,
+      );
+    } catch {
+      onFill = false;
+    }
     let best: RingLocation | null = null;
 
     polygons.forEach((rings, polygonIndex) => {
@@ -50,7 +63,7 @@ export class DeleteRingFeature {
         let hit = false;
         try {
           const hole = turf.polygon([ring]);
-          hit = turf.booleanPointInPolygon(clicked, hole);
+          hit = !onFill && turf.booleanPointInPolygon(clicked, hole);
           if (!hit && toleranceKm > 0) {
             const distance = turf.pointToLineDistance(
               clicked,
