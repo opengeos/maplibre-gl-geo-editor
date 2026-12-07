@@ -3130,9 +3130,29 @@ export class GeoEditor implements IControl {
       return;
     }
 
-    selected.forEach((s) => {
-      const geomanData =
-        s.geomanData ?? this.findGeomanDataForFeature(s.feature);
+    const geomanDataList = selected.map(
+      (s) => s.geomanData ?? this.findGeomanDataForFeature(s.feature),
+    );
+
+    // Geoman's features.delete() fires no feature_removed event, so nothing
+    // else records this deletion, and Undo would revert the operation before
+    // it instead. Record Geoman's current copy of each feature, and restore a
+    // multi-selection in one step.
+    const deleted = selected.map(
+      (s, i) => this.getGeomanFeature(geomanDataList[i]) ?? s.feature,
+    );
+    if (deleted.length === 1) {
+      this.recordDeleteOperation(deleted[0]);
+    } else {
+      this.recordCompositeOperation(
+        deleted,
+        [],
+        `Delete ${deleted.length} features`,
+      );
+    }
+
+    selected.forEach((s, i) => {
+      const geomanData = geomanDataList[i];
       this.deleteGeomanFeatureData(geomanData, s.id);
       this.options.onFeatureDelete?.(s.id);
       this.lastDeletedFeature = s.feature;

@@ -2,6 +2,7 @@ import type { Feature } from 'geojson';
 import * as turf from '@turf/turf';
 import type { Command, HistoryOperationType, GeomanFeatureData } from '../types';
 import type { CommandContext } from './types';
+import { whenImported } from './whenImported';
 
 /**
  * Command for editing a feature.
@@ -116,9 +117,9 @@ export class EditFeatureCommand implements Command {
 
     // Then reimport the target feature
     const imported = this.context.featuresApi.importGeoJsonFeature(targetFeature);
-    if (imported) {
-      this.featureId = String(imported.id);
-    }
+    whenImported(imported, (feature) => {
+      this.featureId = String(feature.id);
+    });
   }
 
   private extractFeatureId(feature: Feature): string | null {
