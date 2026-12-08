@@ -61,10 +61,10 @@ A powerful MapLibre GL plugin for creating and editing geometries. Extends the f
 ## Installation
 
 ```bash
-npm install maplibre-gl-geo-editor @geoman-io/maplibre-geoman-free@^0.9.1 maplibre-gl@^6
+npm install maplibre-gl-geo-editor @geoman-io/maplibre-geoman-free@^0.10.10 maplibre-gl@^6
 ```
 
-Requires Geoman Free 0.9.1 (0.9.x) and MapLibre GL JS 6.x. Both dependencies
+Requires Geoman Free 0.9.1 or later 0.9.x/0.10.x (0.10.10 recommended) and MapLibre GL JS 6.x. Both dependencies
 use ESM; MapLibre 6 requires named or namespace imports rather than a default import.
 
 With Vite, configure the worker before creating any maps:
@@ -122,7 +122,7 @@ or generate changesets. Keep NWR IDs, versions, and relations in application sta
 
 The observer wraps methods on the active helper instance and restores them when
 Geoman is replaced or the editor is removed. Its internal integration and segment
-selection assumptions are tested against Geoman Free 0.9.1. Run the snap tests
+selection assumptions are tested against Geoman Free 0.10.10 (and hold for 0.9.1). Run the snap tests
 when upgrading Geoman; unsupported helper shapes leave tracking unavailable.
 
 ### Getting the identity of a snapped node

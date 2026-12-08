@@ -73,7 +73,7 @@ function visitGeometry(
 
 /**
  * Observe the actual winning return value, without choosing a second snap target.
- * Geoman 0.9.1 passes the winning coordinate array through by reference. Keep this
+ * Geoman 0.9.1 and 0.10.x pass the winning coordinate array through by reference. Keep this
  * assumption covered by tests against the installed peer dependency.
  */
 export function observeSnapping(
@@ -202,7 +202,7 @@ function describeTarget(
   }
 
   // Replay only the winning feature's segment traversal, using the same planar
-  // projection and strict first-minimum rule as Geoman 0.9.1's map adapter.
+  // projection and strict first-minimum rule as Geoman's (0.9.1, 0.10.x) map adapter.
   const screen = helper.gm.mapAdapter.project(pointer);
   let distance = Infinity;
   let segmentPaths:
