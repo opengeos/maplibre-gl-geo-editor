@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Selection highlight browser fixture</title>
+    <link rel="icon" href="data:," />
+    <style>
+      html,
+      body,
+      #map {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="map"></div>
+    <script type="module">
+      import { Map, setWorkerUrl } from "maplibre-gl";
+      import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
+      import { Geoman } from "@geoman-io/maplibre-geoman-free";
+      import { GeoEditor } from "/src/lib/core/GeoEditor.ts";
+      import "maplibre-gl/dist/maplibre-gl.css";
+      import "@geoman-io/maplibre-geoman-free/dist/maplibre-geoman.css";
+      import "/src/lib/styles/geo-editor.css";
+
+      setWorkerUrl(workerUrl);
+      const map = new Map({
+        container: "map",
+        center: [0, 0],
+        zoom: 15,
+        style: {
+          version: 8,
+          sources: {},
+          layers: [
+            {
+              id: "background",
+              type: "background",
+              paint: { "background-color": "#f2f4f7" },
+            },
+          ],
+        },
+      });
+      const errors = [];
+      window.addEventListener("error", (event) => errors.push(event.message));
+      map.on("error", (event) => errors.push(String(event.error)));
+      map.once("load", () => {
+        const gm = new Geoman(map, {});
+        map.once("gm:loaded", async () => {
+          const selections = [];
+          const editor = new GeoEditor({
+            // The attribute panel is what the bug report had open.
+            enableAttributeEditing: true,
+            onSelectionChange: (features) =>
+              selections.push(structuredClone(features)),
+          });
+          editor.setGeoman(gm);
+          map.addControl(editor, "top-left");
+          // A square given in screen pixels, so the test can aim at it.
+          const corners = [
+            [300, 250],
+            [500, 250],
+            [500, 450],
+            [300, 450],
+            [300, 250],
+          ].map((point) => map.unproject(point).toArray());
+          await gm.features.importGeoJsonFeature({
+            type: "Feature",
+            id: "target-polygon",
+            properties: { name: "Target" },
+            geometry: { type: "Polygon", coordinates: [corners] },
+          });
+          window.selectionTest = { map, gm, editor, selections, errors };
+        });
+      });
+    </script>
+  </body>
+</html>

@@ -19,6 +19,16 @@ checks vertex/segment identity, version properties, unsnapping, committed drawin
 coordinates, undo/redo, snapping toggle lifecycle, and dragging a vertex onto a
 segment. It uses the real MapLibre worker, Geoman helper, and mouse interactions.
 
+The selection fixture covers the highlight of a selected feature:
+
+```bash
+playwright-cli -s=geo-editor run-code --filename=tests/browser/selection.playwright.js
+```
+
+It selects a polygon with the attribute panel open, then moves it with each of
+Geoman's own drag, edit, rotate and cut tools. After each one the highlight
+source, the selection and the feature must hold the same geometry.
+
 To test the production examples, build and start the preview server:
 
 ```bash

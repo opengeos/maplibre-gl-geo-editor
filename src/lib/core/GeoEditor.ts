@@ -2034,6 +2034,39 @@ export class GeoEditor implements IControl {
   }
 
   /**
+   * Re-read every selected feature from Geoman and redraw the highlight.
+   *
+   * The selection stores a snapshot of each feature. Geoman's own tools (drag,
+   * edit, rotate, cut) change the geometry without going through this class, so
+   * without this the highlight, `getSelectedFeatures()` and the attribute panel
+   * keep the shape the feature had when it was selected.
+   */
+  private refreshSelectionFromGeoman(): void {
+    if (this.state.selectedFeatures.length === 0) return;
+
+    let changed = false;
+    this.state.selectedFeatures = this.state.selectedFeatures.map((sel) => {
+      const geomanData =
+        sel.geomanData ?? this.findGeomanDataForFeature(sel.feature);
+      const live = this.getGeomanFeature(geomanData);
+      if (
+        !live?.geometry ||
+        JSON.stringify(live.geometry) === JSON.stringify(sel.feature.geometry)
+      ) {
+        return sel;
+      }
+      changed = true;
+      // Keep the attribute panel on the same feature it was editing.
+      if (this.currentEditingFeature === sel.feature) {
+        this.currentEditingFeature = live;
+      }
+      return { ...sel, feature: live, geomanData: geomanData ?? undefined };
+    });
+
+    if (changed) this.updateSelectionHighlight();
+  }
+
+  /**
    * Select features
    */
   selectFeatures(
@@ -4632,6 +4665,16 @@ export class GeoEditor implements IControl {
         }
       }
 
+      // Geoman's own tools moved or reshaped a feature: keep the selection
+      // highlight on it. `feature_updated` fires on every step of a drag, edit
+      // or rotate and is the only event the cut tool sends.
+      if (
+        eventAction === "feature_updated" ||
+        eventAction === "feature_edit_end"
+      ) {
+        this.refreshSelectionFromGeoman();
+      }
+
       // Handle feature removed
       if (eventAction === "feature_removed" && eventFeature) {
         this.lastDeletedFeature = eventFeature;
@@ -4740,7 +4783,9 @@ export class GeoEditor implements IControl {
     if (!this.historyManager) {
       return false;
     }
-    return this.historyManager.undo();
+    const undone = this.historyManager.undo();
+    if (undone) this.refreshSelectionFromGeoman();
+    return undone;
   }
 
   /**
@@ -4751,7 +4796,9 @@ export class GeoEditor implements IControl {
     if (!this.historyManager) {
       return false;
     }
-    return this.historyManager.redo();
+    const redone = this.historyManager.redo();
+    if (redone) this.refreshSelectionFromGeoman();
+    return redone;
   }
 
   /**
