@@ -2,6 +2,7 @@ import type { Feature } from 'geojson';
 import * as turf from '@turf/turf';
 import type { Command, HistoryOperationType, GeomanFeatureData } from '../types';
 import type { CommandContext } from './types';
+import { whenImported } from './whenImported';
 
 /**
  * Command for deleting a feature.
@@ -78,7 +79,9 @@ export class DeleteFeatureCommand implements Command {
   undo(): void {
     const imported = this.context.featuresApi.importGeoJsonFeature(this.feature);
     if (imported) {
-      this.featureId = String(imported.id);
+      whenImported(imported, (featureData) => {
+        this.featureId = String(featureData.id);
+      });
       this.context.onFeatureCreate?.(this.feature);
     }
   }
