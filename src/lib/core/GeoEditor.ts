@@ -3130,17 +3130,61 @@ export class GeoEditor implements IControl {
       return;
     }
 
-    selected.forEach((s) => {
-      const geomanData =
-        s.geomanData ?? this.findGeomanDataForFeature(s.feature);
-      this.deleteGeomanFeatureData(geomanData, s.id);
-      this.options.onFeatureDelete?.(s.id);
-      this.lastDeletedFeature = s.feature;
-      this.lastDeletedFeatureId = s.id;
-      this.logSelectedFeatureCollection("deleted", s.feature);
-    });
+    // A programmatic delete does not fire Geoman's feature_removed event, so
+    // record it here or Undo skips it and reverts the previous action.
+    this.recordSelectionDeleteOperation(selected.map((s) => s.feature));
+
+    // Guard against double-recording should Geoman emit feature_removed.
+    const wasComposite = this.isPerformingCompositeOperation;
+    this.isPerformingCompositeOperation = true;
+    try {
+      selected.forEach((s) => {
+        const geomanData =
+          s.geomanData ?? this.findGeomanDataForFeature(s.feature);
+        this.deleteGeomanFeatureData(geomanData, s.id);
+        this.options.onFeatureDelete?.(s.id);
+        this.lastDeletedFeature = s.feature;
+        this.lastDeletedFeatureId = s.id;
+        this.logSelectedFeatureCollection("deleted", s.feature);
+      });
+    } finally {
+      this.isPerformingCompositeOperation = wasComposite;
+    }
 
     this.clearSelection();
+  }
+
+  /**
+   * Record the deletion of the selected features as one undoable operation.
+   *
+   * @param features - The features being deleted.
+   */
+  private recordSelectionDeleteOperation(features: Feature[]): void {
+    if (
+      features.length === 0 ||
+      !this.historyManager ||
+      this.historyManager.isExecutingCommand() ||
+      this.isPerformingCompositeOperation
+    ) {
+      return;
+    }
+
+    const context = this.getCommandContext();
+    if (!context) {
+      return;
+    }
+
+    if (features.length === 1) {
+      this.historyManager.record(
+        new DeleteFeatureCommand(features[0], context),
+      );
+      return;
+    }
+
+    const commands = features.map((f) => new DeleteFeatureCommand(f, context));
+    this.historyManager.record(
+      new CompositeCommand(commands, `Delete ${features.length} features`),
+    );
   }
 
   private deleteGeomanFeatureData(
