@@ -4349,10 +4349,11 @@ export class GeoEditor implements IControl {
       // from every text field on the page while the control is on the map.
       if (isInputField) return;
 
-      // Ctrl/Cmd + Z - Undo
+      // Ctrl/Cmd + Z - Undo. Claim the key only when the editor undid
+      // something, so a host app can run its own undo when this history is
+      // empty.
       if ((e.ctrlKey || e.metaKey) && e.key === "z" && !e.shiftKey) {
-        this.undo();
-        e.preventDefault();
+        if (this.undo()) e.preventDefault();
         return;
       }
       // Ctrl/Cmd + Y or Ctrl/Cmd + Shift + Z - Redo
@@ -4362,8 +4363,7 @@ export class GeoEditor implements IControl {
           (e.key === "z" && e.shiftKey) ||
           (e.key === "Z" && e.shiftKey))
       ) {
-        this.redo();
-        e.preventDefault();
+        if (this.redo()) e.preventDefault();
         return;
       }
       // Ctrl/Cmd + C
