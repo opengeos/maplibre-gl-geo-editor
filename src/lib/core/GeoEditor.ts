@@ -123,6 +123,10 @@ export class GeoEditor implements IControl {
 
   // Snapping state (independent of other modes)
   private snappingEnabled: boolean = false;
+  // The snapping helper change Geoman is still running, and whether snapping
+  // was re-applied while it ran (see applyGeomanSnappingMode).
+  private snappingModeChange: Promise<void> | null = null;
+  private snappingModeChangeQueued: boolean = false;
   // Topology state (boundary reuse + shared-node editing)
   private topologyEnabled: boolean = false;
   // Prevent geometry updates made by topology handling from being reprocessed.
@@ -334,6 +338,9 @@ export class GeoEditor implements IControl {
     if (this.geoman === geoman) return;
     this.clearSnapObserver();
     this.geoman = geoman;
+    // A change still running on the previous Geoman must not hold this one up.
+    this.snappingModeChange = null;
+    this.snappingModeChangeQueued = false;
     this.setupGeomanEvents();
     this.applySnappingState();
 
@@ -4102,10 +4109,33 @@ export class GeoEditor implements IControl {
 
     try {
       if (typeof this.geoman.enableMode === "function") {
-        if (this.snappingEnabled) {
-          this.geoman.enableMode("helper", "snapping");
-        } else {
-          this.geoman.disableMode("helper", "snapping");
+        // Geoman's enableMode() checks for the snapping helper, awaits, and
+        // then throws "Action instance already exists" if a second enable has
+        // created the helper in the meantime. Two disableAllModes() calls in a
+        // row (the Select tool makes them) each re-apply snapping when Geoman's
+        // teardown settles, so their enables overlap. Send one change at a
+        // time: while one runs, apply the latest state again once it settles.
+        if (this.snappingModeChange) {
+          this.snappingModeChangeQueued = true;
+          return;
+        }
+        const change: unknown = this.snappingEnabled
+          ? this.geoman.enableMode("helper", "snapping")
+          : this.geoman.disableMode("helper", "snapping");
+        if (change && typeof (change as Promise<void>).then === "function") {
+          const settled: Promise<void> = (change as Promise<void>)
+            .catch(() => {
+              // Geoman has already logged why the change failed.
+            })
+            .then(() => {
+              if (this.snappingModeChange !== settled) return;
+              this.snappingModeChange = null;
+              if (this.snappingModeChangeQueued) {
+                this.snappingModeChangeQueued = false;
+                this.applyGeomanSnappingMode();
+              }
+            });
+          this.snappingModeChange = settled;
         }
         return;
       }
