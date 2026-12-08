@@ -3130,22 +3130,33 @@ export class GeoEditor implements IControl {
       return;
     }
 
+    // Resolve each selection's Geoman data once, so the history records the
+    // feature as it is now (it may have been moved or edited since it was
+    // selected) and the delete below acts on the same data.
+    const targets = selected.map((s) => {
+      const geomanData =
+        s.geomanData ?? this.findGeomanDataForFeature(s.feature);
+      return {
+        selection: s,
+        geomanData,
+        current: this.getGeomanFeature(geomanData) ?? s.feature,
+      };
+    });
+
     // A programmatic delete does not fire Geoman's feature_removed event, so
     // record it here or Undo skips it and reverts the previous action.
-    this.recordSelectionDeleteOperation(selected.map((s) => s.feature));
+    this.recordSelectionDeleteOperation(targets.map((t) => t.current));
 
     // Guard against double-recording should Geoman emit feature_removed.
     const wasComposite = this.isPerformingCompositeOperation;
     this.isPerformingCompositeOperation = true;
     try {
-      selected.forEach((s) => {
-        const geomanData =
-          s.geomanData ?? this.findGeomanDataForFeature(s.feature);
+      targets.forEach(({ selection: s, geomanData, current }) => {
         this.deleteGeomanFeatureData(geomanData, s.id);
         this.options.onFeatureDelete?.(s.id);
-        this.lastDeletedFeature = s.feature;
+        this.lastDeletedFeature = current;
         this.lastDeletedFeatureId = s.id;
-        this.logSelectedFeatureCollection("deleted", s.feature);
+        this.logSelectedFeatureCollection("deleted", current);
       });
     } finally {
       this.isPerformingCompositeOperation = wasComposite;

@@ -152,6 +152,24 @@ describe("deleteSelectedFeatures history", () => {
     expect(names(fake.store)).toEqual(["A"]);
   });
 
+  it("restores the feature as it is now, not the selection snapshot", () => {
+    const { editor, anyEditor, fake } = makeEditor();
+    const b = fake.add(polygon("B", 2), "b");
+    const snapshot = structuredClone(b.geoJson);
+    // The feature was moved after it was selected.
+    const moved = polygon("B", 10);
+    b.geoJson.geometry = moved.geometry;
+
+    anyEditor.state.selectedFeatures = [
+      { id: "b", feature: snapshot, geomanData: b },
+    ];
+    editor.deleteSelectedFeatures();
+    editor.undo();
+
+    const [restored] = [...fake.store.values()];
+    expect(restored.geoJson.geometry).toEqual(moved.geometry);
+  });
+
   it("records nothing when history is disabled", () => {
     const editor = new GeoEditor({ enableHistory: false });
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
