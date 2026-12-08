@@ -11,8 +11,8 @@ function makeEditor() {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const anyEditor = editor as any;
   const spies = {
-    undo: vi.fn(),
-    redo: vi.fn(),
+    undo: vi.fn(() => true),
+    redo: vi.fn(() => true),
     copySelectedFeatures: vi.fn(),
     pasteFeatures: vi.fn(),
     deleteSelectedFeatures: vi.fn(),
@@ -121,5 +121,30 @@ describe("keyboard shortcuts and text fields (#50)", () => {
 
     press(document.body, { key: "Escape" });
     expect(spies.clearSelection).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves undo/redo keys to the host when its history has nothing to do", () => {
+    current = makeEditor();
+    const { spies } = current;
+    spies.undo.mockReturnValue(false);
+    spies.redo.mockReturnValue(false);
+
+    for (const init of [
+      { key: "z", ctrlKey: true },
+      { key: "y", ctrlKey: true },
+      { key: "Z", ctrlKey: true, shiftKey: true },
+    ]) {
+      expect(press(document.body, init).defaultPrevented).toBe(false);
+    }
+    expect(spies.undo).toHaveBeenCalledTimes(1);
+    expect(spies.redo).toHaveBeenCalledTimes(2);
+  });
+
+  it("claims redo keys when the editor redid something", () => {
+    current = makeEditor();
+    expect(
+      press(document.body, { key: "y", ctrlKey: true }).defaultPrevented,
+    ).toBe(true);
+    expect(current.spies.redo).toHaveBeenCalledTimes(1);
   });
 });
