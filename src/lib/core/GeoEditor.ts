@@ -174,7 +174,11 @@ export class GeoEditor implements IControl {
 
   // History management (undo/redo)
   private historyManager: HistoryManager | null = null;
-  private pendingEditFeature: Feature | null = null;
+  // Feature geometry as it was when the pointer went down, keyed by Geoman
+  // id, and the edits Geoman has started but not finished.
+  private editBaseline = new Map<string, Feature>();
+  private pendingEdits = new Map<string, Feature>();
+  private boundEditBaselineHandler: (() => void) | null = null;
   private isPerformingCompositeOperation: boolean = false;
 
   // Attribute editing panel
@@ -268,6 +272,7 @@ export class GeoEditor implements IControl {
     this.setupScaleHandler();
     this.setupRotateHandler();
     this.setupMultiDragHandler();
+    this.setupEditBaselineHandler();
     this.setupDrawFinishHandlers();
 
     // Setup styledata listener to modify Geoman's vertex markers when layers change
@@ -300,6 +305,7 @@ export class GeoEditor implements IControl {
     this.removeScaleHandler();
     this.removeRotateHandler();
     this.removeMultiDragHandler();
+    this.removeEditBaselineHandler();
     this.removeDrawFinishHandlers();
     this.removeVertexMarkerStyleListener();
     this.disableAllModes();
@@ -1108,6 +1114,58 @@ export class GeoEditor implements IControl {
     this.map.on("mousedown", this.boundMultiDragMouseDown);
     this.map.on("mousemove", this.boundMultiDragMouseMove);
     this.map.on("mouseup", this.boundMultiDragMouseUp);
+  }
+
+  /**
+   * Remember every feature's geometry as the pointer goes down on the map.
+   *
+   * Geoman delivers its edit events asynchronously: by the time
+   * `feature_edit_start` reaches us the feature has already moved, and the cut
+   * tool sends no start event at all. The pointer going down is the last
+   * moment the geometry is known to be untouched, so undo restores this.
+   */
+  private setupEditBaselineHandler(): void {
+    this.boundEditBaselineHandler = () => {
+      const mode = this.state.activeEditMode;
+      if (mode && !ADVANCED_EDIT_MODES.includes(mode)) {
+        this.captureEditBaseline();
+      }
+    };
+    // Capture phase: this must run before Geoman reacts to the same press.
+    this.map
+      .getContainer()
+      .addEventListener("pointerdown", this.boundEditBaselineHandler, true);
+  }
+
+  private removeEditBaselineHandler(): void {
+    if (this.boundEditBaselineHandler) {
+      this.map
+        .getContainer()
+        .removeEventListener(
+          "pointerdown",
+          this.boundEditBaselineHandler,
+          true,
+        );
+      this.boundEditBaselineHandler = null;
+    }
+    this.editBaseline.clear();
+    this.pendingEdits.clear();
+  }
+
+  /** Snapshot the current geometry of every Geoman feature. */
+  private captureEditBaseline(): void {
+    this.editBaseline.clear();
+    if (!this.geoman) return;
+    try {
+      this.geoman.features.forEach((fd) => {
+        const feature = this.getGeomanFeature(fd);
+        if (!feature?.geometry) return;
+        const id = this.getGeomanIdFromFeature(feature) ?? String(fd.id);
+        this.editBaseline.set(id, turf.clone(feature));
+      });
+    } catch {
+      // forEach not available: edits fall back to Geoman's start event.
+    }
   }
 
   private removeMultiDragHandler(): void {
@@ -4574,6 +4632,28 @@ export class GeoEditor implements IControl {
     return edits;
   }
 
+  /**
+   * Record an edit made by one of Geoman's own tools so it can be undone.
+   *
+   * @param before - The feature before the edit; nothing is recorded without it.
+   * @param after - The feature as Geoman left it.
+   */
+  private recordGeomanEdit(before: Feature | undefined, after: Feature): void {
+    // A press that moved nothing is not an edit.
+    if (
+      !before ||
+      JSON.stringify(before.geometry) === JSON.stringify(after.geometry)
+    ) {
+      return;
+    }
+    const topologyEdits = this.applyTopologyToEditedFeature(before, after);
+    if (topologyEdits.length > 0) {
+      this.recordTopologyEditOperation(before, after, topologyEdits);
+    } else {
+      this.recordEditOperation(before, after);
+    }
+  }
+
   private setupGeomanEvents(): void {
     if (!this.geoman) return;
 
@@ -4633,35 +4713,39 @@ export class GeoEditor implements IControl {
 
       // Handle feature edit start - store pre-edit state
       if (eventAction === "feature_edit_start" && eventFeature) {
-        this.pendingEditFeature = turf.clone(eventFeature);
+        const id = this.getGeomanIdFromFeature(eventFeature);
+        if (id) {
+          this.pendingEdits.set(
+            id,
+            this.editBaseline.get(id) ?? turf.clone(eventFeature),
+          );
+        }
       }
 
       // Handle feature edit end
       if (eventAction === "feature_edit_end" && eventFeature) {
-        let topologyEdits: Array<{
-          oldFeature: Feature;
-          newFeature: Feature;
-        }> = [];
-        if (this.pendingEditFeature) {
-          topologyEdits = this.applyTopologyToEditedFeature(
-            this.pendingEditFeature,
-            eventFeature,
-          );
-        }
+        const id = this.getGeomanIdFromFeature(eventFeature);
+        const before = id ? this.pendingEdits.get(id) : undefined;
+        if (id) this.pendingEdits.delete(id);
         this.lastEditedFeature = eventFeature;
         this.logSelectedFeatureCollection("edited", eventFeature);
-        // Record edit operation in history
-        if (this.pendingEditFeature) {
-          if (topologyEdits.length > 0) {
-            this.recordTopologyEditOperation(
-              this.pendingEditFeature,
-              eventFeature,
-              topologyEdits,
-            );
-          } else {
-            this.recordEditOperation(this.pendingEditFeature, eventFeature);
-          }
-          this.pendingEditFeature = null;
+        this.recordGeomanEdit(before, eventFeature);
+      }
+
+      // The cut tool sends no start or end event, only this one.
+      if (
+        eventAction === "feature_updated" &&
+        (event as { mode?: string }).mode === "cut"
+      ) {
+        const targets =
+          (event as { targetFeatures?: unknown[] }).targetFeatures ?? [];
+        for (const target of targets) {
+          const cut = this.extractFeatureFromEvent(target);
+          const id = cut ? this.getGeomanIdFromFeature(cut) : null;
+          if (!cut || !id) continue;
+          this.lastEditedFeature = cut;
+          this.recordGeomanEdit(this.editBaseline.get(id), cut);
+          this.editBaseline.set(id, turf.clone(cut));
         }
       }
 
