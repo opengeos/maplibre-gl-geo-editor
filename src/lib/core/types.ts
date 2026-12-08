@@ -86,7 +86,7 @@ export interface GeoEditorOptions {
   simplifyTolerance?: number;
   /** Enable snapping by default */
   snappingEnabled?: boolean;
-  /** Expose Geoman's selected snap target (opt-in, tested with Geoman Free 0.9.1). */
+  /** Expose Geoman's selected snap target (opt-in, tested with Geoman Free 0.9.1 and 0.10.10). */
   snapEventsEnabled?: boolean;
   /** Called for each resolved snap preview; this does not mean a vertex was committed. */
   onSnap?: (event: SnapEvent) => void;
