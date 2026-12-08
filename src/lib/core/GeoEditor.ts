@@ -127,15 +127,20 @@ export class GeoEditor implements IControl {
   // was re-applied while it ran (see applyGeomanSnappingMode).
   private snappingModeChange: Promise<void> | null = null;
   private snappingModeChangeQueued: boolean = false;
+  // Geoman modes a teardown is still ending, by "type__mode" key, so an
+  // overlapping teardown waits for them instead of ending them again (see
+  // disableGeomanModes).
+  private endingGeomanModes = new Map<string, Promise<void>>();
   // Topology state (boundary reuse + shared-node editing)
   private topologyEnabled: boolean = false;
   // Prevent geometry updates made by topology handling from being reprocessed.
   private applyingTopology: boolean = false;
 
-  // Monotonic token identifying the most recent enableDrawMode() request. Each
-  // call bumps it so a tool armed after an async teardown can bail if a newer
-  // selection has since superseded it (see enableDrawMode).
-  private drawRequestId: number = 0;
+  // Monotonic token identifying the most recent enableDrawMode() or
+  // enableEditMode() request. Each call bumps it so a tool armed after an async
+  // teardown can bail if a newer selection has since superseded it (see
+  // enableDrawMode).
+  private toolRequestId: number = 0;
 
   // Last known feature operations
   private lastCreatedFeature: Feature | null = null;
@@ -344,9 +349,11 @@ export class GeoEditor implements IControl {
     if (this.geoman === geoman) return;
     this.clearSnapObserver();
     this.geoman = geoman;
-    // A change still running on the previous Geoman must not hold this one up.
+    // A snapping change or teardown still running on the previous Geoman must
+    // not hold this one up.
     this.snappingModeChange = null;
     this.snappingModeChangeQueued = false;
+    this.endingGeomanModes = new Map();
     this.setupGeomanEvents();
     this.applySnappingState();
 
@@ -1424,15 +1431,16 @@ export class GeoEditor implements IControl {
     // flight disable land afterwards and swallow the first interaction on the
     // canvas, producing a "dead click" when switching directly from one draw
     // tool to another (the new tool only starts drawing on the second click).
-    const requestId = ++this.drawRequestId;
+    const requestId = ++this.toolRequestId;
     const teardown = this.disableAllModes();
 
     const activate = (): void => {
-      // A later enableDrawMode() call has superseded this one while the teardown
-      // was in flight; only the most recent request may arm a tool. A plain
-      // mode comparison is not enough here: a fast A -> B -> A reselect would
-      // pass it yet still fire this stale enable before B's teardown settled.
-      if (this.drawRequestId !== requestId) return;
+      // A later enableDrawMode() or enableEditMode() call has superseded this
+      // one while the teardown was in flight; only the most recent request may
+      // arm a tool. A plain mode comparison is not enough here: a fast
+      // A -> B -> A reselect would pass it yet still fire this stale enable
+      // before B's teardown settled.
+      if (this.toolRequestId !== requestId) return;
 
       // Freehand uses our own implementation (not available in Geoman free) and
       // attaches its own canvas handlers, so it is sequenced after the teardown
@@ -1552,7 +1560,22 @@ export class GeoEditor implements IControl {
    * Enable an edit mode
    */
   enableEditMode(mode: EditMode): void {
-    this.disableAllModes();
+    // Start Geoman's edit tool only after the teardown from disableAllModes()
+    // has settled, as enableDrawMode() does for draw tools. Geoman ends any
+    // tool it still counts as active before starting a new one, but it stops
+    // counting the old tool as soon as the teardown starts ending it. Started
+    // at once, the new tool can then start before the old one has ended, and
+    // the Delete tool fails with "MarkerPointer: marker is already enabled".
+    const requestId = ++this.toolRequestId;
+    const teardown = this.disableAllModes();
+    const startGeomanTool = (start: (geoman: GeomanInstance) => void): void => {
+      const activate = (): void => {
+        // Only the most recent tool request may start a tool (see enableDrawMode).
+        if (this.toolRequestId !== requestId || !this.geoman) return;
+        start(this.geoman);
+      };
+      teardown.then(activate, activate);
+    };
 
     // Check if it's an advanced mode (our implementation)
     if (ADVANCED_EDIT_MODES.includes(mode)) {
@@ -1562,24 +1585,24 @@ export class GeoEditor implements IControl {
       switch (mode) {
         case "drag":
           if (this.state.selectedFeatures.length < 2) {
-            this.geoman.enableGlobalDragMode();
+            startGeomanTool((geoman) => geoman.enableGlobalDragMode());
           }
           break;
         case "change":
-          this.geoman.enableGlobalEditMode();
+          startGeomanTool((geoman) => geoman.enableGlobalEditMode());
           break;
         case "rotate":
-          this.geoman.enableGlobalRotateMode();
+          startGeomanTool((geoman) => geoman.enableGlobalRotateMode());
           break;
         case "cut":
-          this.geoman.enableGlobalCutMode();
+          startGeomanTool((geoman) => geoman.enableGlobalCutMode());
           break;
         case "delete":
           if (this.state.selectedFeatures.length > 0) {
             this.deleteSelectedFeatures();
             return;
           }
-          this.geoman.enableGlobalRemovalMode();
+          startGeomanTool((geoman) => geoman.enableGlobalRemovalMode());
           break;
       }
     }
@@ -1594,7 +1617,7 @@ export class GeoEditor implements IControl {
    * Disable all modes
    */
   disableAllModes(): Promise<void> {
-    // geoman.disableAllModes() is async and also tears down the snapping helper.
+    // Ending Geoman's modes is async and also tears down the snapping helper.
     // Keep its promise so the snapping re-enable at the end runs AFTER that
     // teardown settles: re-enabling synchronously lets the still-in-flight
     // disable land afterwards and silently remove snapping, which left it off
@@ -1603,7 +1626,7 @@ export class GeoEditor implements IControl {
     // lets callers (e.g. enableDrawMode) sequence work after that same teardown.
     let geomanDisable: unknown;
     if (this.geoman) {
-      geomanDisable = this.geoman.disableAllModes();
+      geomanDisable = this.disableGeomanModes(this.geoman);
     }
 
     // Disable advanced modes
@@ -1656,6 +1679,67 @@ export class GeoEditor implements IControl {
     // so the chaining contract is uniform.
     this.applySnappingState();
     return Promise.resolve();
+  }
+
+  /**
+   * End every active Geoman mode, like geoman.disableAllModes(), but end draw
+   * and edit tools before helpers, and end each mode only once.
+   *
+   * Geoman ends modes in the order they started. The snapping helper is
+   * re-enabled after each teardown, so it can start before the next tool, and
+   * Geoman would then end it first. The Delete tool resumes snapping as it
+   * ends, and without the helper Geoman logs "MarkerPointer: snapping is not
+   * available".
+   *
+   * Teardowns can also overlap: the Select tool runs two in a row
+   * (enableEditMode() and enableSelectMode() both call disableAllModes()).
+   * Geoman keeps a mode until it has finished ending, so a second
+   * disableMode() call ends it again ("resumeSnapping is called before
+   * pauseSnapping", "MapEvents: handler not found"). An overlapping teardown
+   * waits for the ending already under way instead.
+   */
+  private disableGeomanModes(geoman: GeomanInstance): unknown {
+    const lists = geoman as unknown as {
+      getActiveDrawModes?: () => string[];
+      getActiveEditModes?: () => string[];
+      getActiveHelperModes?: () => string[];
+    };
+    if (
+      typeof lists.getActiveDrawModes !== "function" ||
+      typeof lists.getActiveEditModes !== "function" ||
+      typeof lists.getActiveHelperModes !== "function"
+    ) {
+      return geoman.disableAllModes();
+    }
+
+    type ModeType = "draw" | "edit" | "helper";
+    // Read every list before anything ends, as Geoman does, so a mode that
+    // starts while this teardown runs is left alone.
+    const active: Array<[ModeType, string[]]> = [
+      ["draw", lists.getActiveDrawModes()],
+      ["edit", lists.getActiveEditModes()],
+      ["helper", lists.getActiveHelperModes()],
+    ];
+
+    const endings = this.endingGeomanModes;
+    const endMode = (type: ModeType, mode: string): Promise<void> => {
+      const key = `${type}__${mode}`;
+      const pending = endings.get(key);
+      if (pending) return pending;
+      const ending: Promise<void> = Promise.resolve(
+        geoman.disableMode(type, mode),
+      ).finally(() => {
+        if (endings.get(key) === ending) endings.delete(key);
+      });
+      endings.set(key, ending);
+      return ending;
+    };
+
+    return (async () => {
+      for (const [type, modes] of active) {
+        for (const mode of modes) await endMode(type, mode);
+      }
+    })();
   }
 
   // ============================================================================
