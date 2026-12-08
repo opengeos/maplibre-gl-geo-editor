@@ -130,3 +130,76 @@ describe("selection follows Geoman's own edit tools", () => {
     expect(highlight).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("undo of Geoman's own edit tools", () => {
+  /** An editor in drag mode with nothing selected. */
+  function makeDragEditor() {
+    const made = makeEditor();
+    made.anyEditor.state.selectedFeatures = [];
+    made.anyEditor.state.activeEditMode = "drag";
+    return made;
+  }
+
+  it("restores the geometry from before the pointer went down", () => {
+    const { editor, anyEditor, a, fire } = makeDragEditor();
+
+    anyEditor.captureEditBaseline();
+    // Geoman's start event arrives late: the feature has already moved.
+    a.updateGeometry(square(2));
+    fire({ name: "gm:dragstart", action: "feature_edit_start", feature: a });
+    a.updateGeometry(square(6));
+    fire({ name: "gm:dragend", action: "feature_edit_end", feature: a });
+
+    expect(editor.undo()).toBe(true);
+    expect(a.getGeoJson().geometry).toEqual(square(0));
+    expect(editor.redo()).toBe(true);
+    expect(a.getGeoJson().geometry).toEqual(square(6));
+  });
+
+  it("keeps each feature's own start when two are edited together", () => {
+    const { editor, anyEditor, a, b, fire } = makeDragEditor();
+
+    anyEditor.captureEditBaseline();
+    fire({ name: "gm:dragstart", action: "feature_edit_start", feature: a });
+    fire({ name: "gm:dragstart", action: "feature_edit_start", feature: b });
+    a.updateGeometry(square(1));
+    b.updateGeometry(square(6));
+    fire({ name: "gm:dragend", action: "feature_edit_end", feature: a });
+    fire({ name: "gm:dragend", action: "feature_edit_end", feature: b });
+
+    expect(editor.getHistoryState()?.undoCount).toBe(2);
+    editor.undo();
+    editor.undo();
+    expect(a.getGeoJson().geometry).toEqual(square(0));
+    expect(b.getGeoJson().geometry).toEqual(square(5));
+  });
+
+  it("records a cut, which sends no start or end event", () => {
+    const { editor, anyEditor, a, fire } = makeDragEditor();
+    anyEditor.state.activeEditMode = "cut";
+
+    anyEditor.captureEditBaseline();
+    a.updateGeometry(square(3));
+    fire({
+      name: "gm:cut",
+      action: "feature_updated",
+      mode: "cut",
+      sourceFeatures: [a],
+      targetFeatures: [a],
+    });
+
+    expect(editor.getHistoryState()?.undoCount).toBe(1);
+    expect(editor.undo()).toBe(true);
+    expect(a.getGeoJson().geometry).toEqual(square(0));
+  });
+
+  it("records nothing for a press that moves nothing", () => {
+    const { editor, anyEditor, a, fire } = makeDragEditor();
+
+    anyEditor.captureEditBaseline();
+    fire({ name: "gm:editstart", action: "feature_edit_start", feature: a });
+    fire({ name: "gm:editend", action: "feature_edit_end", feature: a });
+
+    expect(editor.canUndo()).toBe(false);
+  });
+});

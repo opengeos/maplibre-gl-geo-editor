@@ -29,6 +29,16 @@ It selects a polygon with the attribute panel open, then moves it with each of
 Geoman's own drag, edit, rotate and cut tools. After each one the highlight
 source, the selection and the feature must hold the same geometry.
 
+The same fixture checks undo for those four tools:
+
+```bash
+playwright-cli -s=geo-editor run-code --filename=tests/browser/undo.playwright.js
+```
+
+Each tool must add one history entry, undo must return the polygon to exactly
+where it started, and redo must reapply the edit. Pressing a vertex without
+moving it must record nothing.
+
 To test the production examples, build and start the preview server:
 
 ```bash
