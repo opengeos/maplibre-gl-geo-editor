@@ -505,14 +505,17 @@ export interface GeomanFeaturesAPI {
   tmpForEach?: (callback: (feature: GeomanFeatureData) => void) => void;
   has: (sourceName: string, featureId: string) => boolean;
   delete: (featureData: GeomanFeatureData) => void;
-  // deleteAll and importGeoJson are synchronous in older geoman and async in
-  // current geoman; the return types cover both so callers can `await` either.
+  // deleteAll, importGeoJson and importGeoJsonFeature are synchronous in older
+  // geoman and async in current geoman; the return types cover both so callers
+  // can `await` either.
   deleteAll: () => void | Promise<void>;
   importGeoJson: (
     geoJson: FeatureCollection,
     options?: { overwrite?: boolean },
   ) => GeomanImportResult | Promise<GeomanImportResult>;
-  importGeoJsonFeature: (feature: Feature) => GeomanFeatureData | null;
+  importGeoJsonFeature: (
+    feature: Feature,
+  ) => GeomanFeatureData | null | Promise<GeomanFeatureData | null>;
   getFeatureByMouseEvent: (options: {
     event: MapMouseEvent | MapTouchEvent;
     sourceNames?: string[];
