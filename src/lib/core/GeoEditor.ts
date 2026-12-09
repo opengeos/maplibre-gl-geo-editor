@@ -137,8 +137,9 @@ export class GeoEditor implements IControl {
   private applyingTopology: boolean = false;
 
   // Monotonic token identifying the most recent enableDrawMode() or
-  // enableEditMode() request. Each call bumps it so a tool armed after an async
-  // teardown can bail if a newer selection has since superseded it (see
+  // enableEditMode() request. Each request, and each disableAllModes() call,
+  // bumps it so a tool armed after an async teardown can bail if a newer
+  // selection has since superseded it or the tools were turned off (see
   // enableDrawMode).
   private toolRequestId: number = 0;
 
@@ -1431,15 +1432,16 @@ export class GeoEditor implements IControl {
     // flight disable land afterwards and swallow the first interaction on the
     // canvas, producing a "dead click" when switching directly from one draw
     // tool to another (the new tool only starts drawing on the second click).
-    const requestId = ++this.toolRequestId;
     const teardown = this.disableAllModes();
+    // Taken after disableAllModes(), which bumps the token too.
+    const requestId = ++this.toolRequestId;
 
     const activate = (): void => {
       // A later enableDrawMode() or enableEditMode() call has superseded this
-      // one while the teardown was in flight; only the most recent request may
-      // arm a tool. A plain mode comparison is not enough here: a fast
-      // A -> B -> A reselect would pass it yet still fire this stale enable
-      // before B's teardown settled.
+      // one while the teardown was in flight, or disableAllModes() has turned
+      // the tools off; only the most recent request may arm a tool. A plain
+      // mode comparison is not enough here: a fast A -> B -> A reselect would
+      // pass it yet still fire this stale enable before B's teardown settled.
       if (this.toolRequestId !== requestId) return;
 
       // Freehand uses our own implementation (not available in Geoman free) and
@@ -1566,8 +1568,9 @@ export class GeoEditor implements IControl {
     // counting the old tool as soon as the teardown starts ending it. Started
     // at once, the new tool can then start before the old one has ended, and
     // the Delete tool fails with "MarkerPointer: marker is already enabled".
-    const requestId = ++this.toolRequestId;
     const teardown = this.disableAllModes();
+    // Taken after disableAllModes(), which bumps the token too.
+    const requestId = ++this.toolRequestId;
     const startGeomanTool = (start: (geoman: GeomanInstance) => void): void => {
       const activate = (): void => {
         // Only the most recent tool request may start a tool (see enableDrawMode).
@@ -1617,6 +1620,13 @@ export class GeoEditor implements IControl {
    * Disable all modes
    */
   disableAllModes(): Promise<void> {
+    // Drop any tool start still waiting on an earlier teardown (see
+    // enableDrawMode and enableEditMode). Without this, code that picks a tool
+    // and turns the tools off in the same task (enableDrawMode() and then
+    // disableAllModes(), say) would still see the tool start once that
+    // teardown settled.
+    this.toolRequestId++;
+
     // Ending Geoman's modes is async and also tears down the snapping helper.
     // Keep its promise so the snapping re-enable at the end runs AFTER that
     // teardown settles: re-enabling synchronously lets the still-in-flight

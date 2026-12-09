@@ -92,6 +92,7 @@ function makeGeoman() {
     getActiveDrawModes: () => active("draw"),
     getActiveEditModes: () => active("edit"),
     getActiveHelperModes: () => active("helper"),
+    enableDraw: (mode: string) => geoman.enableMode("draw", mode),
     enableGlobalRemovalMode: () => geoman.enableMode("edit", "delete"),
     setGlobalEventsListener: () => {},
   };
@@ -106,6 +107,8 @@ function makeEditor(geoman: any = makeGeoman()) {
   // disableAllModes() and the Select tool reset the map cursor.
   internal.map = { getCanvas: () => document.createElement("canvas") };
   internal.updateToolbarState = () => {};
+  // enableDrawMode() restyles Geoman's vertex markers on the map.
+  internal.applyVertexMarkerStyles = () => {};
   // Snapping is on by default, so this starts the snapping helper.
   editor.setGeoman(geoman);
   return { editor, geoman };
@@ -194,6 +197,37 @@ describe("ending Geoman modes when switching tools", () => {
 
     expect(next.ended).toEqual(["edit__delete", "helper__snapping"]);
   });
+
+  it.each([
+    [
+      "an edit tool",
+      (editor: GeoEditor) => editor.enableEditMode("delete"),
+      "edit",
+      "delete",
+    ],
+    [
+      "a draw tool",
+      (editor: GeoEditor) => editor.enableDrawMode("line"),
+      "draw",
+      "line",
+    ],
+  ] as const)(
+    "does not start %s turned off before its teardown settled",
+    async (_tool, pick, type, mode) => {
+      const { editor, geoman } = makeEditor();
+      await settle();
+
+      // The tool waits for the teardown that ends the snapping helper. The
+      // tools are turned off in the same task, before that teardown settles,
+      // as a host app might do.
+      pick(editor);
+      editor.disableAllModes();
+      await settle();
+
+      expect(geoman.isModeEnabled(type, mode)).toBe(false);
+      expect(consoleError).not.toHaveBeenCalled();
+    },
+  );
 
   it("falls back to disableAllModes() for a Geoman without the mode lists", async () => {
     const geoman = {
