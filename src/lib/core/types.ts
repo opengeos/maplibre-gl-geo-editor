@@ -134,6 +134,15 @@ export interface GeoEditorOptions {
   maxHistorySize?: number;
   /** Callback when history state changes */
   onHistoryChange?: (canUndo: boolean, canRedo: boolean) => void;
+  /** Rich callback fired on every history record, undo, redo, clear, or sync */
+  onHistoryStateChange?: (event: HistoryChangeEvent) => void;
+  /**
+   * Optional shared history adapter (for example, a host application's global
+   * undo/redo manager). When provided, GeoEditor delegates recording, undo,
+   * redo, and toolbar button states to this adapter so GeoEditor and global
+   * controls stay synchronized on a single coherent edit history.
+   */
+  historyAdapter?: HistoryAdapter;
   /** Enable attribute editing panel (default: false) */
   enableAttributeEditing?: boolean;
   /** Schema defining attribute fields per geometry type */
@@ -189,11 +198,16 @@ export interface GeoEditorPopup {
   remove(): this;
 }
 
-// Make all options required except attributeSchema which can remain undefined
+// Make all options required except optional schemas/adapters/callbacks
 export type GeoEditorOptionsRequired = Required<
-  Omit<GeoEditorOptions, "attributeSchema">
+  Omit<
+    GeoEditorOptions,
+    "attributeSchema" | "historyAdapter" | "onHistoryStateChange"
+  >
 > & {
   attributeSchema: AttributeSchema | undefined;
+  historyAdapter: HistoryAdapter | undefined;
+  onHistoryStateChange: ((event: HistoryChangeEvent) => void) | undefined;
 };
 
 // ============================================================================
@@ -439,6 +453,7 @@ export interface GeoEditorEventMap {
   "gm:modechange": { mode: DrawMode | EditMode | null };
   "gm:geojsonload": GeoJsonLoadResult;
   "gm:geojsonsave": GeoJsonSaveResult;
+  "gm:historychange": HistoryChangeEvent;
 }
 
 export type GeoEditorEventType = keyof GeoEditorEventMap;
@@ -570,6 +585,32 @@ export interface HistoryState {
   canRedo: boolean;
   undoCount: number;
   redoCount: number;
+}
+
+/**
+ * Shared history interface allowing GeoEditor and a host application's global
+ * undo/redo stack to operate on one coherent edit history. `HistoryManager`
+ * implements this interface out of the box.
+ */
+export interface HistoryAdapter {
+  record(command: Command): void;
+  undo(): boolean;
+  redo(): boolean;
+  canUndo(): boolean;
+  canRedo(): boolean;
+  getState?(): HistoryState;
+  clear?(): void;
+  getUndoDescription?(): string | null;
+  getRedoDescription?(): string | null;
+  subscribe?(listener: (state: HistoryState) => void): () => void;
+}
+
+export interface HistoryChangeEvent {
+  action: "record" | "undo" | "redo" | "clear" | "sync" | "invalidate";
+  state: HistoryState;
+  revision: number;
+  description?: string | null;
+  source: "editor" | "external";
 }
 
 // ============================================================================

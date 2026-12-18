@@ -107,6 +107,8 @@ export const DEFAULT_OPTIONS: GeoEditorOptionsRequired = {
   enableHistory: true,
   maxHistorySize: 50,
   onHistoryChange: () => {},
+  onHistoryStateChange: undefined,
+  historyAdapter: undefined,
   enableAttributeEditing: false,
   attributeSchema: undefined as AttributeSchema | undefined,
   onAttributeChange: () => {},
