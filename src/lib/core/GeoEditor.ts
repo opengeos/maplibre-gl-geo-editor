@@ -38,6 +38,7 @@ import type {
   SnapEvent,
 } from "./types";
 import { observeSnapping } from "./snapEvents";
+import { enhanceLineAndPolygonDrawing } from "./drawClosingAndSnapping";
 import { HistoryManager } from "./HistoryManager";
 import { resolveImportedCount, type GeomanImportResult } from "./importResult";
 import {
@@ -1595,6 +1596,7 @@ export class GeoEditor implements IControl {
         this.enableFreehandMode();
       } else if (this.geoman) {
         this.geoman.enableDraw(mode === "massing" ? "polygon" : mode);
+        enhanceLineAndPolygonDrawing(this.geoman);
         // Apply semi-transparent vertex marker styles after a short delay
         // to allow Geoman to create its drawing layers
         setTimeout(() => this.applyVertexMarkerStyles(), 50);
@@ -5250,6 +5252,13 @@ export class GeoEditor implements IControl {
       );
       const eventAction = (event as { action?: string }).action ?? "";
       if (eventAction === "mode_end") this.updateSnap(null);
+      if (
+        eventAction === "mode_start" ||
+        eventAction === "start" ||
+        eventAction === "update"
+      ) {
+        enhanceLineAndPolygonDrawing(this.geoman);
+      }
 
       // Handle feature creation
       if (
