@@ -15,12 +15,59 @@ interface Rect {
 }
 
 export type LabelProjectFn = (lngLat: [number, number]) => { x: number; y: number };
+export type LabelMeasureFn = (text: string) => { width: number; height: number };
 
 const DEFAULT_CHAR_WIDTH = 7.2;
 const DEFAULT_LINE_HEIGHT = 20;
-const DEFAULT_PADDING_X = 12;
+const DEFAULT_PADDING_X = 16;
 const DEFAULT_PADDING_Y = 6;
 const DEFAULT_GAP = 4;
+
+let cachedMeasureContext: CanvasRenderingContext2D | null | undefined;
+
+/**
+ * Measure rendered label pill dimensions using a Canvas 2D text context matching
+ * the overlay font, falling back to a deterministic character estimate when
+ * Canvas 2D is unavailable (e.g. headless DOM tests).
+ */
+export function defaultMeasureLabel(text: string): {
+  width: number;
+  height: number;
+} {
+  if (cachedMeasureContext === undefined && typeof document !== "undefined") {
+    try {
+      const canvas = document.createElement("canvas");
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.font =
+          '500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+        cachedMeasureContext = ctx;
+      } else {
+        cachedMeasureContext = null;
+      }
+    } catch {
+      cachedMeasureContext = null;
+    }
+  }
+  const height = DEFAULT_LINE_HEIGHT + DEFAULT_PADDING_Y;
+  if (cachedMeasureContext) {
+    const measured = cachedMeasureContext.measureText(text).width;
+    if (Number.isFinite(measured) && measured > 0) {
+      // Reserve extra room for pill padding and optional status indicator dot
+      return {
+        width: Math.max(28, Math.ceil(measured + DEFAULT_PADDING_X + 12)),
+        height,
+      };
+    }
+  }
+  return {
+    width: Math.max(
+      28,
+      Math.round(text.length * DEFAULT_CHAR_WIDTH + DEFAULT_PADDING_X),
+    ),
+    height,
+  };
+}
 
 function rectsOverlap(a: Rect, b: Rect, margin: number): boolean {
   return !(
@@ -123,12 +170,17 @@ function buildCandidateOffsets(
 /**
  * Compute deterministic, non-destructive label placements without altering any
  * source feature geometry or underlying label text.
+ *
+ * Entries in `manualOffsets` with a `null` value represent an explicit
+ * in-memory reset override that takes precedence over feature-level
+ * `__label_manual_offset` without mutating feature properties.
  */
 export function computeLabelPlacements(
   features: Feature[],
   project: LabelProjectFn,
   options: LabelCollisionOptions = {},
-  manualOffsets: ReadonlyMap<string, [number, number]> = new Map(),
+  manualOffsets: ReadonlyMap<string, [number, number] | null> = new Map(),
+  measureLabel: LabelMeasureFn = defaultMeasureLabel,
 ): LabelPlacementResult {
   const enabled = options.enabled ?? false;
   const labelProperties = options.labelProperties ?? [
@@ -167,10 +219,11 @@ export function computeLabelPlacements(
     const props = feature.properties as
       | { __label_manual_offset?: unknown }
       | undefined;
-    let manualOffset: [number, number] | null =
-      manualOffsets.get(featureId) ?? null;
-    if (
-      !manualOffset &&
+    let manualOffset: [number, number] | null = null;
+    if (manualOffsets.has(featureId)) {
+      // Explicit in-memory override (including `null` reset) takes precedence
+      manualOffset = manualOffsets.get(featureId) ?? null;
+    } else if (
       Array.isArray(props?.__label_manual_offset) &&
       props.__label_manual_offset.length === 2 &&
       typeof props.__label_manual_offset[0] === "number" &&
@@ -182,11 +235,9 @@ export function computeLabelPlacements(
       ];
     }
 
-    const width = Math.max(
-      28,
-      Math.round(text.length * DEFAULT_CHAR_WIDTH + DEFAULT_PADDING_X),
-    );
-    const height = DEFAULT_LINE_HEIGHT + DEFAULT_PADDING_Y;
+    const measured = measureLabel(text);
+    const width = Math.max(28, Math.ceil(measured.width));
+    const height = Math.max(DEFAULT_LINE_HEIGHT, Math.ceil(measured.height));
 
     items.push({
       featureId,
@@ -210,7 +261,9 @@ export function computeLabelPlacements(
     const bManual = b.manualOffset ? 1 : 0;
     if (aManual !== bManual) return bManual - aManual;
     if (a.priority !== b.priority) return b.priority - a.priority;
-    const idCmp = a.featureId.localeCompare(b.featureId);
+    // Locale-independent code-unit comparison keeps ordering identical across hosts
+    const idCmp =
+      a.featureId < b.featureId ? -1 : a.featureId > b.featureId ? 1 : 0;
     return idCmp !== 0 ? idCmp : a.order - b.order;
   });
 

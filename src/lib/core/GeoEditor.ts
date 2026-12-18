@@ -218,10 +218,12 @@ export class GeoEditor implements IControl {
 
   // Optional label collision avoidance state (Issue #81)
   private labelCollisionEnabled: boolean = false;
-  private manualLabelOffsets = new Map<string, [number, number]>();
+  private manualLabelOffsets = new Map<string, [number, number] | null>();
   private lastLabelLayout: LabelPlacementResult | null = null;
   private labelOverlayEl: HTMLDivElement | null = null;
   private boundLabelMapMove: (() => void) | null = null;
+  private activeLabelDragCleanup: (() => void) | null = null;
+  private suppressedNativeLabelLayers = new Map<string, unknown>();
   // The snapping helper change Geoman is still running, and whether snapping
   // was re-applied while it ran (see applyGeomanSnappingMode).
   private snappingModeChange: Promise<void> | null = null;
@@ -547,6 +549,10 @@ export class GeoEditor implements IControl {
     if (this.options.hideGeomanControl) {
       this.hideGeomanControl();
     }
+
+    // Invalidate cached label layout and recompute against the newly attached feature store
+    this.lastLabelLayout = null;
+    this.refreshLabelLayoutIfActive();
   }
 
   /**
@@ -699,6 +705,7 @@ export class GeoEditor implements IControl {
     this.layerVisible = visible;
     this.editableLayerManager.setVisibility(this.activeLayerId, visible);
     this.setSelectionHighlightVisibility(visible);
+    this.syncLabelOverlayWithLayerVisibility();
     if (!visible) {
       if (this.state.selectedFeatures.length > 0) {
         this.clearSelection();
@@ -806,6 +813,7 @@ export class GeoEditor implements IControl {
   private syncSelectionWithLayerVisibility(): void {
     const hidden = !this.layerVisible || this.areGeomanLayersHidden();
     this.setSelectionHighlightVisibility(!hidden);
+    this.syncLabelOverlayWithLayerVisibility();
     if (hidden) {
       if (this.state.selectedFeatures.length > 0) {
         this.clearSelection();
@@ -3369,6 +3377,7 @@ export class GeoEditor implements IControl {
         this.currentEditingGeomanData,
         newProperties,
       );
+      this.refreshLabelLayoutIfActive();
     }
 
     // Fire callback
@@ -4753,6 +4762,7 @@ export class GeoEditor implements IControl {
     }
 
     this.clearSelection();
+    this.refreshLabelLayoutIfActive();
   }
 
   /**
@@ -5340,7 +5350,10 @@ export class GeoEditor implements IControl {
     if (
       this.options.helperModes.includes("snapping") ||
       this.options.helperModes.includes("topology") ||
-      this.options.showLockButton
+      this.options.showLockButton ||
+      this.options.showSnapSettings ||
+      this.options.showDimensionsButton ||
+      this.options.showLabelCollisionButton
     ) {
       const helperGroup = this.createHelperToolsGroup();
       toolsWrapper.appendChild(helperGroup);
@@ -7060,10 +7073,40 @@ export class GeoEditor implements IControl {
 
   /**
    * Return a manually placed label to automatic placement.
+   * Uses an in-memory null override so property-based `__label_manual_offset`
+   * values are also reset without mutating source feature properties.
    */
   clearLabelManualOffset(featureId: string): LabelPlacementResult {
-    this.manualLabelOffsets.delete(String(featureId));
+    this.manualLabelOffsets.set(String(featureId), null);
     return this.refreshLabelLayout();
+  }
+
+  private hasActiveLabelOverlay(): boolean {
+    if (this.labelCollisionEnabled) return true;
+    for (const offset of this.manualLabelOffsets.values()) {
+      if (offset !== null) return true;
+    }
+    return false;
+  }
+
+  private refreshLabelLayoutIfActive(): void {
+    if (this.hasActiveLabelOverlay() && this.map) {
+      this.refreshLabelLayout();
+    }
+  }
+
+  private syncLabelOverlayWithLayerVisibility(): void {
+    if (!this.isLayerVisible()) {
+      if (this.labelOverlayEl) {
+        this.labelOverlayEl.innerHTML = "";
+        this.labelOverlayEl.style.display = "none";
+      }
+      this.restoreNativeLabelLayers();
+      return;
+    }
+    if (this.hasActiveLabelOverlay()) {
+      this.refreshLabelLayout();
+    }
   }
 
   /**
@@ -7099,18 +7142,21 @@ export class GeoEditor implements IControl {
   private setupLabelCollisionHandler(): void {
     if (!this.map || typeof this.map.on !== "function") return;
     this.boundLabelMapMove = () => {
-      if (this.labelCollisionEnabled || this.manualLabelOffsets.size > 0) {
+      if (this.hasActiveLabelOverlay()) {
         this.refreshLabelLayout();
       }
     };
     this.map.on("move", this.boundLabelMapMove);
     this.map.on("zoom", this.boundLabelMapMove);
-    if (this.labelCollisionEnabled) {
+    if (this.labelCollisionEnabled && this.geoman) {
       this.refreshLabelLayout();
     }
   }
 
   private removeLabelCollisionHandler(): void {
+    this.activeLabelDragCleanup?.();
+    this.activeLabelDragCleanup = null;
+    this.restoreNativeLabelLayers();
     if (this.map && typeof this.map.off === "function" && this.boundLabelMapMove) {
       this.map.off("move", this.boundLabelMapMove);
       this.map.off("zoom", this.boundLabelMapMove);
@@ -7122,11 +7168,84 @@ export class GeoEditor implements IControl {
     }
   }
 
+  /**
+   * Suppress native Geoman symbol-layer label text while the collision overlay
+   * owns placement so labels are never rendered twice.
+   */
+  private suppressNativeLabelLayers(): void {
+    if (!this.map || typeof this.map.getStyle !== "function") return;
+    try {
+      const style = this.map.getStyle();
+      const layers = style?.layers;
+      if (!Array.isArray(layers)) return;
+      for (const layer of layers) {
+        if (layer.type !== "symbol") continue;
+        const source = (layer as { source?: unknown }).source;
+        if (
+          typeof source !== "string" ||
+          (!source.startsWith("geoman") && !source.startsWith("gm_")) ||
+          source.includes("temporary") ||
+          source.includes("tmp")
+        ) {
+          continue;
+        }
+        if (!this.suppressedNativeLabelLayers.has(layer.id)) {
+          let previousOpacity: unknown = 1;
+          if (typeof this.map.getPaintProperty === "function") {
+            try {
+              const current = this.map.getPaintProperty(layer.id, "text-opacity");
+              if (current !== undefined) {
+                previousOpacity = current;
+              }
+            } catch {
+              previousOpacity = 1;
+            }
+          }
+          this.suppressedNativeLabelLayers.set(layer.id, previousOpacity);
+        }
+        if (typeof this.map.setPaintProperty === "function") {
+          try {
+            this.map.setPaintProperty(layer.id, "text-opacity", 0);
+          } catch {
+            // Ignore layers without text-opacity support
+          }
+        }
+      }
+    } catch {
+      // Ignore if map style is not ready
+    }
+  }
+
+  /**
+   * Restore native Geoman symbol-layer label text when the overlay releases ownership.
+   */
+  private restoreNativeLabelLayers(): void {
+    if (this.suppressedNativeLabelLayers.size === 0) return;
+    if (this.map && typeof this.map.setPaintProperty === "function") {
+      for (const [layerId, priorOpacity] of this.suppressedNativeLabelLayers.entries()) {
+        try {
+          if (typeof this.map.getLayer === "function" && !this.map.getLayer(layerId)) {
+            continue;
+          }
+          this.map.setPaintProperty(
+            layerId,
+            "text-opacity",
+            (priorOpacity ?? 1) as number,
+          );
+        } catch {
+          // Ignore removed or unavailable layers
+        }
+      }
+    }
+    this.suppressedNativeLabelLayers.clear();
+  }
+
   private renderLabelCollisionOverlay(result: LabelPlacementResult): void {
     const mapContainer = this.map?.getContainer?.();
     if (!mapContainer) return;
 
     const shouldShow =
+      this.isLayerVisible() &&
       (result.enabled || result.manualCount > 0) &&
       result.placements.length > 0;
     if (!shouldShow) {
@@ -7134,8 +7253,11 @@ export class GeoEditor implements IControl {
         this.labelOverlayEl.innerHTML = "";
         this.labelOverlayEl.style.display = "none";
       }
+      this.restoreNativeLabelLayers();
       return;
     }
+
+    this.suppressNativeLabelLayers();
 
     if (!this.labelOverlayEl) {
       const overlay = document.createElement("div");
@@ -7211,18 +7333,30 @@ export class GeoEditor implements IControl {
       el.addEventListener("mousedown", (e) => {
         e.stopPropagation();
         e.preventDefault();
+        this.activeLabelDragCleanup?.();
         const startX = e.clientX;
         const startY = e.clientY;
         const baseOffset: [number, number] = [p.offset[0], p.offset[1]];
+        let cancelled = false;
         const onMove = (moveEvt: MouseEvent) => {
+          if (cancelled) return;
           const dx = moveEvt.clientX - startX;
           const dy = moveEvt.clientY - startY;
           el.style.left = `${p.anchorPoint.x + baseOffset[0] + dx}px`;
           el.style.top = `${p.anchorPoint.y + baseOffset[1] + dy}px`;
         };
-        const onUp = (upEvt: MouseEvent) => {
+        const cleanup = () => {
+          cancelled = true;
           window.removeEventListener("mousemove", onMove);
           window.removeEventListener("mouseup", onUp);
+          if (this.activeLabelDragCleanup === cleanup) {
+            this.activeLabelDragCleanup = null;
+          }
+        };
+        const onUp = (upEvt: MouseEvent) => {
+          const wasCancelled = cancelled;
+          cleanup();
+          if (wasCancelled || !this.map) return;
           const dx = upEvt.clientX - startX;
           const dy = upEvt.clientY - startY;
           if (Math.hypot(dx, dy) >= 2) {
@@ -7232,6 +7366,7 @@ export class GeoEditor implements IControl {
             ]);
           }
         };
+        this.activeLabelDragCleanup = cleanup;
         window.addEventListener("mousemove", onMove);
         window.addEventListener("mouseup", onUp);
       });
@@ -8117,9 +8252,7 @@ export class GeoEditor implements IControl {
         this.logSelectedFeatureCollection("created", createdFeature);
         // Record create operation in history
         this.recordCreateOperation(createdFeature);
-        if (this.labelCollisionEnabled) {
-          this.refreshLabelLayout();
-        }
+        this.refreshLabelLayoutIfActive();
 
         // Show attribute panel for newly created feature
         if (this.options.enableAttributeEditing) {
@@ -8179,9 +8312,7 @@ export class GeoEditor implements IControl {
         eventAction === "feature_edit_end"
       ) {
         this.refreshSelectionFromGeoman();
-        if (this.labelCollisionEnabled) {
-          this.refreshLabelLayout();
-        }
+        this.refreshLabelLayoutIfActive();
       }
 
       // Handle feature removed
@@ -8199,9 +8330,7 @@ export class GeoEditor implements IControl {
         this.logSelectedFeatureCollection("deleted", eventFeature);
         // Record delete operation in history
         this.recordDeleteOperation(eventFeature);
-        if (this.labelCollisionEnabled) {
-          this.refreshLabelLayout();
-        }
+        this.refreshLabelLayoutIfActive();
       }
 
       // Handle mode changes
@@ -8424,9 +8553,7 @@ export class GeoEditor implements IControl {
           this.isExecutingExternalHistory = false;
         }
         this.refreshSelectionFromGeoman();
-        if (this.labelCollisionEnabled) {
-          this.refreshLabelLayout();
-        }
+        this.refreshLabelLayoutIfActive();
       },
       undo: () => {
         this.isExecutingExternalHistory = true;
@@ -8436,9 +8563,7 @@ export class GeoEditor implements IControl {
           this.isExecutingExternalHistory = false;
         }
         this.refreshSelectionFromGeoman();
-        if (this.labelCollisionEnabled) {
-          this.refreshLabelLayout();
-        }
+        this.refreshLabelLayoutIfActive();
       },
     };
   }
@@ -8486,6 +8611,7 @@ export class GeoEditor implements IControl {
     }
     if (undone) {
       this.refreshSelectionFromGeoman();
+      this.refreshLabelLayoutIfActive();
       if (this.historyAdapter) {
         const canUndo = this.canUndo();
         const canRedo = this.canRedo();
@@ -8523,6 +8649,7 @@ export class GeoEditor implements IControl {
     }
     if (redone) {
       this.refreshSelectionFromGeoman();
+      this.refreshLabelLayoutIfActive();
       if (this.historyAdapter) {
         const canUndo = this.canUndo();
         const canRedo = this.canRedo();

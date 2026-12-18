@@ -201,4 +201,148 @@ describe("GeoEditor optional label collision handling (Issue #81)", () => {
       false,
     );
   });
+
+  it("handles property-based offsets, Geoman attachment, layer visibility, native label suppression, and drag teardown", () => {
+    const paintCalls: Array<{ id: string; prop: string; val: unknown }> = [];
+    const customContainer = document.createElement("div");
+    const canvas = document.createElement("canvas");
+    const featureWithPropOffset: Feature = {
+      type: "Feature",
+      id: "prop-lbl",
+      properties: {
+        text: "Anchored",
+        __label_manual_offset: [50, -30],
+      },
+      geometry: { type: "Point", coordinates: [100, 100] },
+    };
+
+    const mockMap = {
+      getCanvas: vi.fn(() => canvas),
+      getContainer: vi.fn(() => customContainer),
+      on: vi.fn(),
+      off: vi.fn(),
+      getLayer: vi.fn((id: string) => ({ id })),
+      getSource: vi.fn(() => undefined),
+      addSource: vi.fn(),
+      addLayer: vi.fn(),
+      removeLayer: vi.fn(),
+      removeSource: vi.fn(),
+      getStyle: vi.fn(() => ({
+        layers: [{ id: "gm_main-text", type: "symbol", source: "gm_main" }],
+      })),
+      getPaintProperty: vi.fn(() => 1),
+      setPaintProperty: vi.fn((id: string, prop: string, val: unknown) => {
+        paintCalls.push({ id, prop, val });
+      }),
+      getLayoutProperty: vi.fn(() => "visible"),
+      project: vi.fn(([x, y]: [number, number]) => ({ x, y })),
+      boxZoom: { isEnabled: vi.fn(() => true), disable: vi.fn(), enable: vi.fn() },
+      dragPan: { isEnabled: vi.fn(() => true), disable: vi.fn(), enable: vi.fn() },
+      doubleClickZoom: { isEnabled: vi.fn(() => true), disable: vi.fn(), enable: vi.fn() },
+    };
+
+    const onLayout = vi.fn();
+    const standalone = new GeoEditor({
+      helperModes: [],
+      showLockButton: false,
+      showSnapSettings: false,
+      showDimensionsButton: false,
+      showLabelCollisionButton: true,
+      labelCollisionAvoidance: true,
+      onLabelLayoutChange: onLayout,
+    });
+    standalone.onAdd(mockMap as unknown as MapLibreMap);
+
+    // Button is created even when all other helper gates are disabled
+    const ctrlEl = (standalone as unknown as { container: HTMLElement }).container;
+    expect(
+      ctrlEl.querySelector('button[data-helper="label-collision"]'),
+    ).not.toBeNull();
+
+    // Attaching Geoman refreshes initial layout immediately
+    const gm = {
+      enableDraw: vi.fn(),
+      disableDraw: vi.fn(),
+      toggleDraw: vi.fn(),
+      drawEnabled: vi.fn(() => false),
+      enableMode: vi.fn(),
+      disableMode: vi.fn(),
+      disableAllModes: vi.fn(),
+      getActiveDrawModes: vi.fn(() => []),
+      getActiveEditModes: vi.fn(() => []),
+      setGlobalEventsListener: vi.fn(),
+      features: {
+        getAll: vi.fn(() => ({
+          type: "FeatureCollection" as const,
+          features: [featureWithPropOffset],
+        })),
+        forEach: vi.fn(),
+        delete: vi.fn(),
+        importGeoJsonFeature: vi.fn(),
+        importGeoJson: vi.fn(),
+        get: vi.fn(),
+      },
+    };
+    standalone.setGeoman(gm as unknown as GeomanInstance);
+    expect(standalone.getLabelPlacements().placements).toHaveLength(1);
+    expect(standalone.getLabelPlacements().placements[0].manual).toBe(true);
+    // Native symbol layer text-opacity suppressed while overlay owns placement
+    expect(
+      paintCalls.some(
+        (c) => c.id === "gm_main-text" && c.prop === "text-opacity" && c.val === 0,
+      ),
+    ).toBe(true);
+
+    // Clearing manual offset overrides property-based offset without mutating feature properties
+    const reset = standalone.clearLabelManualOffset("prop-lbl");
+    expect(reset.placements[0].manual).toBe(false);
+    expect(featureWithPropOffset.properties?.__label_manual_offset).toEqual([
+      50, -30,
+    ]);
+
+    // Hiding backing layer hides overlay and restores native text-opacity
+    paintCalls.length = 0;
+    standalone.setLayerVisibility(false);
+    const overlayEl = customContainer.querySelector(
+      ".geo-editor-label-layer",
+    ) as HTMLDivElement;
+    expect(overlayEl.style.display).toBe("none");
+    expect(
+      paintCalls.some(
+        (c) => c.id === "gm_main-text" && c.prop === "text-opacity" && c.val === 1,
+      ),
+    ).toBe(true);
+
+    // Re-showing restores overlay, then start drag and teardown before mouseup
+    standalone.setLayerVisibility(true);
+    const pill = customContainer.querySelector(
+      ".geo-editor-label-item",
+    ) as HTMLElement;
+    expect(pill).not.toBeNull();
+    pill.dispatchEvent(
+      new MouseEvent("mousedown", { clientX: 10, clientY: 10, bubbles: true }),
+    );
+    const callsBeforeRemove = onLayout.mock.calls.length;
+    standalone.onRemove();
+    window.dispatchEvent(
+      new MouseEvent("mouseup", { clientX: 80, clientY: 80, bubbles: true }),
+    );
+    expect(onLayout.mock.calls.length).toBe(callsBeforeRemove);
+  });
+
+  it("supports custom label width measurement and locale-independent code-unit ordering", () => {
+    const wideA = makeLabelFeature("B", [100, 100], "MMM");
+    const wideB = makeLabelFeature("a", [150, 100], "MMM");
+    const res = computeLabelPlacements(
+      [wideB, wideA],
+      project1to1,
+      { enabled: true },
+      new Map(),
+      () => ({ width: 120, height: 24 }),
+    );
+    // In UTF-16 code units, 'B' (66) < 'a' (97) regardless of host locale
+    expect(res.placements.map((p) => p.featureId)).toEqual(["B", "a"]);
+    // With measured width 120, centers 50px apart overlap so 'a' must move
+    expect(res.placements[1].status).toBe("moved");
+  });
 });
