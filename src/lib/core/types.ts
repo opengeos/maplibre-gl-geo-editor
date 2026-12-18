@@ -101,6 +101,16 @@ export interface GeoEditorOptions {
   enableContextMenu?: boolean;
   /** Callback fired after cross-layer copy/cut/paste/move operations */
   onLayerTransfer?: (result: LayerTransferResult) => void;
+  /** Initial editable layers (vector, annotation, or sketch) */
+  editableLayers?: EditableLayer[];
+  /** Whether the initial active layer starts locked against geometry edits (default: false) */
+  locked?: boolean;
+  /** Show the layer lock toggle button in the toolbar (default: true) */
+  showLockButton?: boolean;
+  /** Callback fired when a layer's lock state changes */
+  onLayerLockChange?: (event: LayerLockChangeEvent) => void;
+  /** Callback fired when an editable/annotation/sketch layer is saved */
+  onLayerSave?: (result: LayerSaveResult) => void;
   /** Show text labels on toolbar buttons */
   showLabels?: boolean;
   /** Enable keyboard shortcuts for selecting draw/edit tools (default: true) */
@@ -241,6 +251,9 @@ export type GeoEditorOptionsRequired = Required<
     | "toolShortcuts"
     | "shortcutStorageKey"
     | "onShortcutsChange"
+    | "editableLayers"
+    | "onLayerLockChange"
+    | "onLayerSave"
   >
 > & {
   attributeSchema: AttributeSchema | undefined;
@@ -253,6 +266,9 @@ export type GeoEditorOptionsRequired = Required<
   onShortcutsChange:
     | ((shortcuts: Partial<Record<ToolMode, string>>) => void)
     | undefined;
+  editableLayers: EditableLayer[] | undefined;
+  onLayerLockChange: ((event: LayerLockChangeEvent) => void) | undefined;
+  onLayerSave: ((result: LayerSaveResult) => void) | undefined;
 };
 
 // ============================================================================
@@ -502,6 +518,8 @@ export interface GeoEditorEventMap {
   "gm:geojsonsave": GeoJsonSaveResult;
   "gm:historychange": HistoryChangeEvent;
   "gm:shortcutschange": { shortcuts: Partial<Record<ToolMode, string>> };
+  "gm:layerlockchange": LayerLockChangeEvent;
+  "gm:layersave": LayerSaveResult;
 }
 
 export type GeoEditorEventType = keyof GeoEditorEventMap;
@@ -768,4 +786,46 @@ export interface LayerTransferResult {
   transferred: Feature[];
   skipped: Array<{ feature: Feature; reason: string }>;
   error?: string;
+}
+
+// ============================================================================
+// Editable / Annotation / Sketch Layer Types
+// ============================================================================
+
+export type EditableLayerKind = "vector" | "annotation" | "sketch";
+
+export interface EditableLayerStyle {
+  fillColor?: string;
+  fillOpacity?: number;
+  lineColor?: string;
+  lineWidth?: number;
+  lineOpacity?: number;
+  pointColor?: string;
+  pointRadius?: number;
+  textColor?: string;
+}
+
+export interface EditableLayer {
+  id: string;
+  name: string;
+  kind: EditableLayerKind;
+  visible: boolean;
+  opacity: number;
+  locked: boolean;
+  saved: boolean;
+  style?: EditableLayerStyle;
+  lastSavedAt?: string;
+}
+
+export interface LayerSaveResult {
+  layer: EditableLayer;
+  featureCollection: FeatureCollection;
+  count: number;
+  filename?: string;
+}
+
+export interface LayerLockChangeEvent {
+  layerId: string;
+  locked: boolean;
+  layer: EditableLayer;
 }
