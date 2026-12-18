@@ -391,6 +391,7 @@ export function attachSelectableSnapTargets(
   getTolerance: () => number,
   onMatch: (match: SnapMatch | null) => void,
   shouldFallbackToGeoman: () => boolean = () => false,
+  preserveNativeEvents: () => boolean = () => false,
 ): (() => void) | null {
   if (!helper || typeof helper.getSnappedLngLat !== "function") {
     return null;
@@ -419,8 +420,28 @@ export function attachSelectableSnapTargets(
       applySnapHelperTolerance(this, tol);
     }
     const match = resolveSnap(lngLat, point);
+    // When native Geoman snap observation is enabled without custom target
+    // overrides, delegate to Geoman's wrapped handler so gm:snap / gm:unsnap
+    // receive exact vertex/segment identity while still showing visual feedback.
+    if (preserveNativeEvents()) {
+      onMatch(match);
+      return original.call(this, lngLat, point);
+    }
     if (match) {
       onMatch(match);
+      // For vertex/edge snaps, invoke original if native observer is present
+      if (
+        (match.targetType === "vertex" || match.targetType === "edge") &&
+        shouldFallbackToGeoman()
+      ) {
+        const nativeResult = original.call(this, lngLat, point);
+        if (
+          nativeResult &&
+          (nativeResult[0] !== lngLat[0] || nativeResult[1] !== lngLat[1])
+        ) {
+          return nativeResult;
+        }
+      }
       return [...match.coordinate];
     }
     if (shouldFallbackToGeoman()) {

@@ -6474,6 +6474,7 @@ export class GeoEditor implements IControl {
       () => this.snapTolerance,
       (match) => this.updateSnapFeedback(match),
       () => this.snapTargets.vertex,
+      () => Boolean(this.options.snapEventsEnabled && !this.hasCustomSnapConfig),
     );
     if (detach) {
       this.detachSelectableSnap = detach;

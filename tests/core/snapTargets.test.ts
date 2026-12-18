@@ -295,4 +295,74 @@ describe("GeoEditor selectable snap targets & visual feedback (Issue #80)", () =
     );
     expect(editor.getCurrentSnapMatch()).toBeNull();
   });
+
+  it("preserves native Geoman snap observation when snapEventsEnabled is active without custom overrides", () => {
+    const nativeSpy = vi.fn((ll: [number, number]) => [0, 0] as [number, number]);
+    const helper = {
+      tolerance: 15,
+      getSnappedLngLat: nativeSpy,
+    };
+    const canvas = document.createElement("canvas");
+    const containerEl = document.createElement("div");
+    const mockMap = {
+      getCanvas: vi.fn(() => canvas),
+      getContainer: vi.fn(() => containerEl),
+      on: vi.fn(),
+      off: vi.fn(),
+      getLayer: vi.fn(() => undefined),
+      getSource: vi.fn(() => undefined),
+      addSource: vi.fn(),
+      addLayer: vi.fn(),
+      removeLayer: vi.fn(),
+      removeSource: vi.fn(),
+      getStyle: vi.fn(() => ({ layers: [] })),
+      project: vi.fn(([x, y]: [number, number]) => ({ x, y })),
+      boxZoom: { isEnabled: vi.fn(() => true), disable: vi.fn(), enable: vi.fn() },
+      dragPan: { isEnabled: vi.fn(() => true), disable: vi.fn(), enable: vi.fn() },
+      doubleClickZoom: { isEnabled: vi.fn(() => true), disable: vi.fn(), enable: vi.fn() },
+    };
+    const poly: Feature = {
+      type: "Feature",
+      id: "p-native",
+      properties: {},
+      geometry: {
+        type: "LineString",
+        coordinates: [
+          [0, 0],
+          [100, 0],
+        ],
+      },
+    };
+    const gm = {
+      enableDraw: vi.fn(),
+      disableDraw: vi.fn(),
+      toggleDraw: vi.fn(),
+      drawEnabled: vi.fn(() => false),
+      enableMode: vi.fn(),
+      disableMode: vi.fn(),
+      disableAllModes: vi.fn(),
+      getActiveDrawModes: vi.fn(() => []),
+      getActiveEditModes: vi.fn(() => []),
+      setGlobalEventsListener: vi.fn(),
+      actionInstances: { helper__snapping: helper },
+      features: {
+        getAll: vi.fn(() => ({ type: "FeatureCollection" as const, features: [poly] })),
+        forEach: vi.fn(),
+        delete: vi.fn(),
+        importGeoJsonFeature: vi.fn(),
+        importGeoJson: vi.fn(),
+        get: vi.fn(),
+      },
+    };
+    const ed = new GeoEditor({ snapEventsEnabled: true, snappingEnabled: true });
+    ed.onAdd(mockMap as unknown as MapLibreMap);
+    ed.setGeoman(gm as unknown as GeomanInstance);
+    ed.enableDrawMode("line");
+    (ed as unknown as { syncSelectableSnapPatch: () => void }).syncSelectableSnapPatch();
+
+    const out = helper.getSnappedLngLat([50, 2], [50, 2]);
+    expect(nativeSpy).toHaveBeenCalledOnce();
+    expect(out).toEqual([0, 0]);
+    expect(ed.getCurrentSnapMatch()?.targetType).toBe("midpoint");
+  });
 });
