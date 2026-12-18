@@ -1007,3 +1007,146 @@
   letter-spacing: 0.4px;
   color: #6c757d;
 }
+
+/* ============================================================================
+   Tool Help & Keyboard Shortcuts Panel
+   ============================================================================ */
+
+.geo-editor-help-panel {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 360px;
+  max-width: calc(100% - 20px);
+  max-height: 78vh;
+  background: #fff;
+  border-radius: 8px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+  display: flex;
+  flex-direction: column;
+  z-index: 1002;
+  overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+.geo-editor-help-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  background: #f8f9fa;
+  border-bottom: 1px solid #e5e5e5;
+}
+
+.geo-editor-help-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: #222;
+}
+
+.geo-editor-help-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 14px;
+}
+
+.geo-editor-help-section-title {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: #666;
+  margin: 8px 0 6px;
+}
+
+.geo-editor-help-section-title:first-child {
+  margin-top: 0;
+}
+
+.geo-editor-help-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid #f0f0f0;
+}
+
+.geo-editor-help-row:last-child {
+  border-bottom: none;
+}
+
+.geo-editor-help-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.geo-editor-help-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: #222;
+}
+
+.geo-editor-help-desc {
+  font-size: 12px;
+  color: #555;
+  line-height: 1.35;
+  margin-top: 2px;
+}
+
+.geo-editor-shortcut-btn {
+  flex-shrink: 0;
+  min-width: 58px;
+  padding: 4px 8px;
+  border: 1px solid #d0d7de;
+  border-radius: 4px;
+  background: #f6f8fa;
+  color: #24292f;
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  cursor: pointer;
+  text-align: center;
+  transition: all 0.15s ease;
+}
+
+.geo-editor-shortcut-btn:hover {
+  border-color: #3388ff;
+  background: #eef5ff;
+}
+
+.geo-editor-shortcut-btn--recording {
+  border-color: #3388ff;
+  background: #3388ff;
+  color: #fff;
+}
+
+.geo-editor-shortcut-btn--empty {
+  color: #888;
+  font-style: italic;
+}
+
+.geo-editor-help-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 14px;
+  background: #f8f9fa;
+  border-top: 1px solid #e5e5e5;
+  font-size: 11px;
+  color: #666;
+}
+
+.geo-editor-help-reset-btn {
+  padding: 4px 10px;
+  border: 1px solid #d0d7de;
+  border-radius: 4px;
+  background: #fff;
+  color: #333;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.geo-editor-help-reset-btn:hover {
+  background: #f0f0f0;
+}

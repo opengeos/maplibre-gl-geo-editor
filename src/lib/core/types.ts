@@ -53,6 +53,19 @@ export type EditMode =
 
 export type HelperMode = "snapping" | "topology" | "measurements";
 
+export type ToolMode = DrawMode | EditMode;
+
+export interface ToolHelpInfo {
+  mode: ToolMode;
+  label: string;
+  /** Concise input sequence and completion gesture description */
+  help: string;
+  /** Default keyboard shortcut (e.g. "p", "l", "r") */
+  defaultShortcut?: string;
+}
+
+export type ToolShortcutMap = Partial<Record<ToolMode, string | null>>;
+
 export type FileMode = "open" | "save";
 
 export type ToolbarPosition =
@@ -90,6 +103,16 @@ export interface GeoEditorOptions {
   onLayerTransfer?: (result: LayerTransferResult) => void;
   /** Show text labels on toolbar buttons */
   showLabels?: boolean;
+  /** Enable keyboard shortcuts for selecting draw/edit tools (default: true) */
+  enableToolShortcuts?: boolean;
+  /** Custom keyboard shortcut overrides keyed by draw/edit mode */
+  toolShortcuts?: ToolShortcutMap;
+  /** Optional localStorage key for persisting customized tool shortcuts */
+  shortcutStorageKey?: string;
+  /** Show the tool help & keyboard shortcut customization button in the toolbar (default: true) */
+  showHelpButton?: boolean;
+  /** Callback fired when tool shortcuts are customized or reset */
+  onShortcutsChange?: (shortcuts: Partial<Record<ToolMode, string>>) => void;
   /** Default tolerance for line simplification */
   simplifyTolerance?: number;
   /** Click hit-test tolerance in pixels for selecting thin lines and points (default: 15) */
@@ -206,7 +229,7 @@ export interface GeoEditorPopup {
   remove(): this;
 }
 
-// Make all options required except optional schemas/adapters/callbacks
+// Make all options required except optional schemas/adapters/overrides/callbacks
 export type GeoEditorOptionsRequired = Required<
   Omit<
     GeoEditorOptions,
@@ -215,6 +238,9 @@ export type GeoEditorOptionsRequired = Required<
     | "onHistoryStateChange"
     | "vectorLayers"
     | "onLayerTransfer"
+    | "toolShortcuts"
+    | "shortcutStorageKey"
+    | "onShortcutsChange"
   >
 > & {
   attributeSchema: AttributeSchema | undefined;
@@ -222,6 +248,11 @@ export type GeoEditorOptionsRequired = Required<
   onHistoryStateChange: ((event: HistoryChangeEvent) => void) | undefined;
   vectorLayers: VectorLayerTarget[] | undefined;
   onLayerTransfer: ((result: LayerTransferResult) => void) | undefined;
+  toolShortcuts: ToolShortcutMap | undefined;
+  shortcutStorageKey: string | undefined;
+  onShortcutsChange:
+    | ((shortcuts: Partial<Record<ToolMode, string>>) => void)
+    | undefined;
 };
 
 // ============================================================================
@@ -470,6 +501,7 @@ export interface GeoEditorEventMap {
   "gm:geojsonload": GeoJsonLoadResult;
   "gm:geojsonsave": GeoJsonSaveResult;
   "gm:historychange": HistoryChangeEvent;
+  "gm:shortcutschange": { shortcuts: Partial<Record<ToolMode, string>> };
 }
 
 export type GeoEditorEventType = keyof GeoEditorEventMap;
