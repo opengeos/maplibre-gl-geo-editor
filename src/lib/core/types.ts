@@ -93,6 +93,14 @@ export interface GeoEditorOptions {
   helperModes?: HelperMode[];
   /** Toolbar orientation */
   toolbarOrientation?: ToolbarOrientation;
+  /** Registered vector layer targets for cross-layer copy/cut/paste/move */
+  vectorLayers?: VectorLayerTarget[];
+  /** Currently active vector layer ID (default: 'default') */
+  activeLayerId?: string;
+  /** Enable right-click context menu for copy/cut/paste and move-to-layer actions (default: true) */
+  enableContextMenu?: boolean;
+  /** Callback fired after cross-layer copy/cut/paste/move operations */
+  onLayerTransfer?: (result: LayerTransferResult) => void;
   /** Show text labels on toolbar buttons */
   showLabels?: boolean;
   /** Enable keyboard shortcuts for selecting draw/edit tools (default: true) */
@@ -228,6 +236,8 @@ export type GeoEditorOptionsRequired = Required<
     | "attributeSchema"
     | "historyAdapter"
     | "onHistoryStateChange"
+    | "vectorLayers"
+    | "onLayerTransfer"
     | "toolShortcuts"
     | "shortcutStorageKey"
     | "onShortcutsChange"
@@ -236,6 +246,8 @@ export type GeoEditorOptionsRequired = Required<
   attributeSchema: AttributeSchema | undefined;
   historyAdapter: HistoryAdapter | undefined;
   onHistoryStateChange: ((event: HistoryChangeEvent) => void) | undefined;
+  vectorLayers: VectorLayerTarget[] | undefined;
+  onLayerTransfer: ((result: LayerTransferResult) => void) | undefined;
   toolShortcuts: ToolShortcutMap | undefined;
   shortcutStorageKey: string | undefined;
   onShortcutsChange:
@@ -473,8 +485,10 @@ export interface GeoEditorEventMap {
   "gm:scalestart": { feature: Feature };
   "gm:scaleend": { feature: Feature; scaleFactor: number };
   "gm:rotate": { feature: Feature; angle: number };
-  "gm:copy": { features: Feature[] };
-  "gm:paste": { features: Feature[] };
+  "gm:copy": { features: Feature[]; sourceLayerId?: string };
+  "gm:cut": { features: Feature[]; sourceLayerId: string };
+  "gm:paste": { features: Feature[]; targetLayerId?: string; skipped?: Array<{ feature: Feature; reason: string }> };
+  "gm:layertransfer": LayerTransferResult;
   "gm:split": SplitResult;
   "gm:union": UnionResult;
   "gm:difference": DifferenceResult;
@@ -717,4 +731,41 @@ export interface AttributeChangeEvent {
   newProperties: GeoJsonProperties;
   /** Whether this is a newly created feature */
   isNewFeature: boolean;
+}
+
+// ============================================================================
+// Cross-Layer Transfer Types
+// ============================================================================
+
+export type VectorGeometryFamily = "point" | "line" | "polygon" | "any";
+
+export interface VectorLayerTarget {
+  /** Unique layer identifier */
+  id: string;
+  /** Display name shown in context menus and transfer dialogs */
+  name: string;
+  /** Compatible geometry families accepted by this layer (defaults to ['any']) */
+  geometryTypes?: VectorGeometryFamily[];
+  /** Optional attribute schema for preserving compatible attributes on transfer */
+  attributeSchema?: AttributeSchema;
+  /** Optional explicit list of allowed attribute names */
+  allowedAttributes?: string[];
+  /** Whether the layer is locked against geometry edits */
+  locked?: boolean;
+  /** Optional callback for reading features from an external vector layer */
+  getFeatures?: () => Feature[];
+  /** Optional callback for inserting features into an external vector layer */
+  addFeatures?: (features: Feature[]) => void;
+  /** Optional callback for removing features by ID from an external vector layer */
+  removeFeatures?: (featureIds: string[]) => void;
+}
+
+export interface LayerTransferResult {
+  success: boolean;
+  operation: "copy" | "cut" | "paste" | "move";
+  sourceLayerId: string;
+  targetLayerId: string;
+  transferred: Feature[];
+  skipped: Array<{ feature: Feature; reason: string }>;
+  error?: string;
 }

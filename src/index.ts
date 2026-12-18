@@ -53,6 +53,10 @@ export type {
   AttributeFieldDefinition,
   AttributeSchema,
   AttributeChangeEvent,
+  // Cross-layer transfer types
+  VectorGeometryFamily,
+  VectorLayerTarget,
+  LayerTransferResult,
 } from "./lib/core/types";
 
 // Feature exports
