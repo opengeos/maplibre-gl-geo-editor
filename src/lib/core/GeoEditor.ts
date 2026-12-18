@@ -10,7 +10,6 @@ import type {
   FeatureCollection,
   Polygon,
   LineString,
-  Point,
   Position,
   GeoJsonProperties,
 } from "geojson";
@@ -72,6 +71,12 @@ import {
   DeleteRingFeature,
 } from "../features";
 import { getPolygonFeatures } from "../utils/selectionUtils";
+import {
+  findClosestFeatureAtPoint,
+  getLatitudeAdjustedToleranceKm,
+  type HitTestCandidate,
+  type ScreenPoint,
+} from "../utils/selectionHitTest";
 import { isPolygon, isLine } from "../utils/geometryUtils";
 
 /**
@@ -117,6 +122,8 @@ export class GeoEditor implements IControl {
 
   // Selection mode state
   private isSelectMode: boolean = false;
+  private selectBoxZoomEnabled: boolean | null = null;
+  private layerVisible: boolean = true;
 
   // Interactive selection mode for union/difference
   private pendingOperation: "union" | "difference" | null = null;
@@ -314,6 +321,8 @@ export class GeoEditor implements IControl {
     this.removeEditBaselineHandler();
     this.removeDrawFinishHandlers();
     this.removeVertexMarkerStyleListener();
+    this.clearSelection();
+    this.removeSelectionHighlight();
     this.disableAllModes();
 
     // Cleanup popup and attribute panel
@@ -434,14 +443,28 @@ export class GeoEditor implements IControl {
       if (!this.isSelectMode && !this.pendingOperation) {
         return;
       }
-      if (!this.geoman) {
+      if (!this.geoman || !this.layerVisible || this.state.collapsed || this.areGeomanLayersHidden()) {
         return;
       }
 
-      // Find the clicked feature (prefer Geoman's hit test, fallback to turf)
+      // Find the clicked feature. Screen-space hit testing gives thin lines
+      // and points a generous pixel tolerance and prevents enclosing polygons
+      // from masking thin lines drawn on top of them.
+      const pointHit = this.findFeatureAtPoint(
+        e.lngLat.lng,
+        e.lngLat.lat,
+        e.point,
+      );
+      const geomanHit = this.findFeatureByMouseEvent(e);
+      const isPointOrLine = (f: Feature | undefined): boolean =>
+        f?.geometry?.type === "Point" ||
+        f?.geometry?.type === "MultiPoint" ||
+        f?.geometry?.type === "LineString" ||
+        f?.geometry?.type === "MultiLineString";
       const result =
-        this.findFeatureByMouseEvent(e) ||
-        this.findFeatureAtPoint(e.lngLat.lng, e.lngLat.lat);
+        pointHit && isPointOrLine(pointHit.feature)
+          ? pointHit
+          : geomanHit || pointHit;
 
       if (result) {
         const { feature, geomanData } = result;
@@ -469,135 +492,230 @@ export class GeoEditor implements IControl {
   }
 
   /**
-   * Calculate click tolerance in kilometers based on current zoom level.
-   * At lower zoom levels (zoomed out), we need a larger geographic tolerance
-   * to achieve a reasonable pixel-based click area.
+   * Get the selection hit-test tolerance in pixels.
    */
-  private getClickToleranceKm(): number {
-    const zoom = this.map.getZoom();
-    // Base tolerance in pixels (how many pixels away from a feature counts as a hit)
-    const pixelTolerance = 15;
-    // At zoom 0, the world is ~40,000 km wide in 256 pixels
-    // Each zoom level doubles the resolution
-    const worldWidthKm = 40075; // Earth's circumference in km
-    const tileSize = 512; // MapLibre default tile size
-    const pixelsAtZoom = tileSize * Math.pow(2, zoom);
-    const kmPerPixel = worldWidthKm / pixelsAtZoom;
-    return kmPerPixel * pixelTolerance;
+  getSelectionTolerance(): number {
+    return this.options.selectionTolerance;
   }
 
   /**
-   * Find a feature at a given point
+   * Update the selection hit-test tolerance in pixels.
+   */
+  setSelectionTolerance(pixels: number): void {
+    if (Number.isFinite(pixels) && pixels > 0) {
+      this.options.selectionTolerance = pixels;
+    }
+  }
+
+  /**
+   * Check whether the editor's feature layer is currently visible.
+   */
+  isLayerVisible(): boolean {
+    return this.layerVisible && !this.areGeomanLayersHidden();
+  }
+
+  /**
+   * Notify GeoEditor when its backing feature layer is shown or hidden.
+   * Hiding clears any active selection and deactivates editing modes so
+   * hidden features cannot remain selected or editable.
+   */
+  setLayerVisibility(visible: boolean): void {
+    this.layerVisible = visible;
+    this.setSelectionHighlightVisibility(visible);
+    if (!visible) {
+      if (this.state.selectedFeatures.length > 0) {
+        this.clearSelection();
+      }
+      if (
+        this.state.activeDrawMode ||
+        this.state.activeEditMode ||
+        this.isSelectMode ||
+        this.pendingOperation
+      ) {
+        void this.disableAllModes();
+      }
+    }
+  }
+
+  /**
+   * Inspect MapLibre style layers to detect when all Geoman-managed feature
+   * layers have been hidden externally (e.g. via `map.setLayoutProperty`).
+   */
+  private areGeomanLayersHidden(): boolean {
+    if (!this.map || typeof this.map.getStyle !== "function") {
+      return false;
+    }
+    try {
+      const style = this.map.getStyle();
+      const layers = style?.layers;
+      if (!Array.isArray(layers) || layers.length === 0) {
+        return false;
+      }
+      const geomanLayers = layers.filter((layer) => {
+        const source = (layer as { source?: unknown }).source;
+        return (
+          typeof source === "string" &&
+          (source.startsWith("geoman") || source.startsWith("gm_")) &&
+          !source.includes("temporary") &&
+          !source.includes("tmp")
+        );
+      });
+      if (geomanLayers.length === 0) {
+        return false;
+      }
+      return geomanLayers.every((layer) => {
+        const layoutVis = (layer as { layout?: { visibility?: string } }).layout
+          ?.visibility;
+        if (layoutVis === "none") return true;
+        if (typeof this.map.getLayoutProperty === "function") {
+          try {
+            return this.map.getLayoutProperty(layer.id, "visibility") === "none";
+          } catch {
+            return false;
+          }
+        }
+        return false;
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  private setSelectionHighlightVisibility(visible: boolean): void {
+    if (!this.map || typeof this.map.getLayer !== "function") return;
+    const vis = visible ? "visible" : "none";
+    for (const layerId of [
+      INTERNAL_IDS.SELECTION_FILL_LAYER,
+      INTERNAL_IDS.SELECTION_LINE_LAYER,
+      INTERNAL_IDS.SELECTION_CIRCLE_LAYER,
+    ]) {
+      try {
+        if (this.map.getLayer(layerId)) {
+          this.map.setLayoutProperty(layerId, "visibility", vis);
+        }
+      } catch {
+        // Ignore missing/removed layers
+      }
+    }
+  }
+
+  private removeSelectionHighlight(): void {
+    if (!this.map) return;
+    for (const layerId of [
+      INTERNAL_IDS.SELECTION_CIRCLE_LAYER,
+      INTERNAL_IDS.SELECTION_LINE_LAYER,
+      INTERNAL_IDS.SELECTION_FILL_LAYER,
+    ]) {
+      try {
+        if (typeof this.map.getLayer === "function" && this.map.getLayer(layerId)) {
+          this.map.removeLayer(layerId);
+        }
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    try {
+      if (
+        typeof this.map.getSource === "function" &&
+        this.map.getSource(INTERNAL_IDS.SELECTION_SOURCE)
+      ) {
+        this.map.removeSource(INTERNAL_IDS.SELECTION_SOURCE);
+      }
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+
+  private syncSelectionWithLayerVisibility(): void {
+    const hidden = !this.layerVisible || this.areGeomanLayersHidden();
+    this.setSelectionHighlightVisibility(!hidden);
+    if (hidden) {
+      if (this.state.selectedFeatures.length > 0) {
+        this.clearSelection();
+      }
+      if (
+        this.state.activeDrawMode ||
+        this.state.activeEditMode ||
+        this.isSelectMode ||
+        this.pendingOperation
+      ) {
+        void this.disableAllModes();
+      }
+    }
+  }
+
+  /**
+   * Calculate click tolerance in kilometers based on current zoom level and latitude.
+   */
+  private getClickToleranceKm(lat: number = 0): number {
+    const zoom =
+      typeof this.map?.getZoom === "function" ? this.map.getZoom() : 12;
+    return getLatitudeAdjustedToleranceKm(
+      zoom,
+      lat,
+      this.options.selectionTolerance,
+    );
+  }
+
+  /**
+   * Find a feature at a given point using screen-space pixel tolerance (with
+   * latitude-adjusted geographic fallback when map projection is unavailable).
    */
   private findFeatureAtPoint(
     lng: number,
     lat: number,
+    clickPoint?: ScreenPoint,
   ): { feature: Feature; geomanData: GeomanFeatureData } | null {
     if (!this.geoman) {
       return null;
     }
 
-    const clickPoint: [number, number] = [lng, lat];
-    const point = turf.point(clickPoint);
-    let result: { feature: Feature; geomanData: GeomanFeatureData } | null =
-      null;
-
-    // Calculate zoom-aware tolerance for point and line hit detection
-    const toleranceKm = this.getClickToleranceKm();
-
-    // Try to get all features first using getAll()
-    let allFeatures: Feature[] = [];
-    const geomanDataMap = new Map<string, GeomanFeatureData>();
+    const candidates: HitTestCandidate<GeomanFeatureData>[] = [];
 
     try {
-      // Try forEach to build a map of geoman data
-      let index = 0;
       this.geoman.features.forEach((fd) => {
+        if (!fd || fd.temporary) return;
         const feature = this.getGeomanFeature(fd);
-        // Skip if geoman data or its geoJson is undefined
-        if (!fd || !feature || !feature.geometry) {
-          index++;
-          return;
-        }
-        // Use index as fallback since fd.id might be undefined
-        const featureId = String(fd.id ?? feature.id ?? `feature-${index}`);
-        allFeatures.push(feature);
-        geomanDataMap.set(featureId, fd);
-        // Also map by index for reliable lookup
-        geomanDataMap.set(`idx-${index}`, fd);
-        index++;
+        if (!feature || !feature.geometry) return;
+        candidates.push({ feature, data: fd });
       });
     } catch {
       try {
         const fc = this.geoman.features.getAll();
-        // Filter out undefined/null features
-        allFeatures = (fc.features || []).filter((f) => f && f.geometry);
+        const features = (fc.features || []).filter((f) => f && f.geometry);
+        for (const feature of features) {
+          const fd = this.findGeomanDataForFeature(feature);
+          if (fd) {
+            candidates.push({ feature, data: fd });
+          }
+        }
       } catch {
         return null;
       }
     }
 
-    // Now check each feature
-    for (let i = 0; i < allFeatures.length; i++) {
-      const feature = allFeatures[i];
-
-      // Skip undefined or null features
-      if (!feature || !feature.geometry) {
-        continue;
-      }
-
-      const featureId = String(feature.id ?? `feature-${i}`);
-      // Try to get geoman data by feature id first, then by index
-      const geomanData =
-        geomanDataMap.get(featureId) || geomanDataMap.get(`idx-${i}`);
-
-      try {
-        let isHit = false;
-
-        if (feature.geometry.type === "Point") {
-          const featurePoint = turf.point(
-            (feature.geometry as Point).coordinates as [number, number],
-          );
-          const distance = turf.distance(point, featurePoint, {
-            units: "kilometers",
-          });
-          isHit = distance < toleranceKm;
-        } else if (
-          feature.geometry.type === "Polygon" ||
-          feature.geometry.type === "MultiPolygon"
-        ) {
-          const inside = turf.booleanPointInPolygon(
-            point,
-            feature as Feature<Polygon>,
-          );
-          isHit = inside;
-        } else if (
-          feature.geometry.type === "LineString" ||
-          feature.geometry.type === "MultiLineString"
-        ) {
-          const nearestPoint = turf.nearestPointOnLine(
-            feature as Feature<LineString>,
-            point,
-          );
-          isHit =
-            nearestPoint.properties.dist !== undefined &&
-            nearestPoint.properties.dist < toleranceKm;
-        }
-
-        if (isHit) {
-          // If we don't have geomanData, create a minimal one with delete method
-          const fd = geomanData || this.findGeomanDataForFeature(feature);
-          if (fd) {
-            result = { feature, geomanData: fd };
-            break;
-          }
-        }
-      } catch {
-        // Continue to next feature
-      }
+    if (candidates.length === 0) {
+      return null;
     }
 
-    return result;
+    const hasProject = typeof this.map?.project === "function";
+    const project = hasProject
+      ? (lngLat: [number, number]): ScreenPoint => {
+          const projected = this.map.project(lngLat);
+          return { x: projected.x, y: projected.y };
+        }
+      : undefined;
+    const clickPointPx =
+      clickPoint ?? (project ? project([lng, lat]) : undefined);
+
+    const best = findClosestFeatureAtPoint(candidates, [lng, lat], {
+      tolerancePx: this.options.selectionTolerance,
+      toleranceKm: this.getClickToleranceKm(lat),
+      clickPointPx,
+      project,
+    });
+
+    return best ? { feature: best.feature, geomanData: best.data } : null;
   }
 
   /**
@@ -1344,6 +1462,18 @@ export class GeoEditor implements IControl {
   enableSelectMode(): void {
     this.disableAllModes();
     this.isSelectMode = true;
+    // Temporarily disable MapLibre boxZoom while in select mode so Shift+click
+    // reaches our click handler for multi-selection.
+    if (
+      this.selectBoxZoomEnabled === null &&
+      this.map?.boxZoom &&
+      typeof this.map.boxZoom.isEnabled === "function"
+    ) {
+      this.selectBoxZoomEnabled = this.map.boxZoom.isEnabled();
+      if (this.selectBoxZoomEnabled) {
+        this.map.boxZoom.disable();
+      }
+    }
     this.map.getCanvas().style.cursor = "pointer";
     this.updateToolbarState();
   }
@@ -1353,7 +1483,15 @@ export class GeoEditor implements IControl {
    */
   disableSelectMode(): void {
     this.isSelectMode = false;
-    this.map.getCanvas().style.cursor = "";
+    if (this.selectBoxZoomEnabled !== null && this.map?.boxZoom) {
+      if (this.selectBoxZoomEnabled) {
+        this.map.boxZoom.enable();
+      }
+      this.selectBoxZoomEnabled = null;
+    }
+    if (this.map) {
+      this.map.getCanvas().style.cursor = "";
+    }
   }
 
   /**
@@ -1515,6 +1653,7 @@ export class GeoEditor implements IControl {
       if (this.state.isDrawing) {
         this.applyVertexMarkerStyles();
       }
+      this.syncSelectionWithLayerVisibility();
     };
 
     this.map.on("styledata", this.boundStyleDataHandler);
@@ -2274,6 +2413,10 @@ export class GeoEditor implements IControl {
         geomanData: resolvedGeomanData ?? undefined,
       });
       this.updateSelectionHighlight();
+      if (this.state.selectedFeatures.length !== 1) {
+        this.hideAttributePanel();
+        this.hideFeaturePropertiesPopup();
+      }
       this.options.onSelectionChange?.(this.getSelectedFeatures());
       this.logSelectedFeatureCollection("selected");
     }
@@ -2287,6 +2430,10 @@ export class GeoEditor implements IControl {
       (s) => s.id !== featureId,
     );
     this.updateSelectionHighlight();
+    if (this.state.selectedFeatures.length !== 1) {
+      this.hideAttributePanel();
+      this.hideFeaturePropertiesPopup();
+    }
     this.options.onSelectionChange?.(this.getSelectedFeatures());
     this.logSelectedFeatureCollection("selected");
   }
@@ -3766,6 +3913,34 @@ export class GeoEditor implements IControl {
       if (wrapper) {
         wrapper.style.display = this.state.collapsed ? "none" : "";
       }
+
+      const collapseBtn = this.toolbar.querySelector(
+        `.${CSS_PREFIX}-collapse-btn`,
+      ) as HTMLButtonElement | null;
+      if (collapseBtn) {
+        const editIcon =
+          '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a.996.996 0 0 0 0-1.41l-2.34-2.34a.996.996 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z" fill="currentColor"/></svg>';
+        const collapseIcon =
+          '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" fill="currentColor"/></svg>';
+        collapseBtn.innerHTML = this.state.collapsed ? editIcon : collapseIcon;
+        collapseBtn.title = this.state.collapsed
+          ? "Expand toolbar"
+          : "Collapse toolbar";
+      }
+    }
+
+    if (this.state.collapsed) {
+      if (this.state.selectedFeatures.length > 0) {
+        this.clearSelection();
+      }
+      if (
+        this.state.activeDrawMode ||
+        this.state.activeEditMode ||
+        this.isSelectMode ||
+        this.pendingOperation
+      ) {
+        void this.disableAllModes();
+      }
     }
 
     this._emitControlEvent(this.state.collapsed ? "collapse" : "expand");
@@ -4857,6 +5032,14 @@ export class GeoEditor implements IControl {
       if (eventAction === "feature_removed" && eventFeature) {
         this.lastDeletedFeature = eventFeature;
         this.lastDeletedFeatureId = this.getGeomanIdFromFeature(eventFeature);
+        if (
+          this.lastDeletedFeatureId &&
+          this.state.selectedFeatures.some(
+            (s) => s.id === this.lastDeletedFeatureId,
+          )
+        ) {
+          this.removeFromSelection(this.lastDeletedFeatureId);
+        }
         this.logSelectedFeatureCollection("deleted", eventFeature);
         // Record delete operation in history
         this.recordDeleteOperation(eventFeature);

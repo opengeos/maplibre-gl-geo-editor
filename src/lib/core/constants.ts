@@ -83,6 +83,7 @@ export const DEFAULT_OPTIONS: GeoEditorOptionsRequired = {
   toolbarOrientation: "vertical",
   showLabels: false,
   simplifyTolerance: 0.001,
+  selectionTolerance: 15,
   snappingEnabled: true,
   snapEventsEnabled: false,
   onSnap: () => {},
