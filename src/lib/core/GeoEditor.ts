@@ -56,7 +56,21 @@ import type {
   ExactDimensionValues,
   ExactDimensionApplyResult,
   LabelPlacementResult,
+  FeatureRevisionSource,
+  ObjectHistoryActor,
+  FeatureRevision,
+  FeatureHistoryRecord,
+  FeatureHistoryStoreData,
+  ObjectHistoryPermissionPolicy,
+  RevertFeatureOptions,
+  RevertFeatureResult,
+  ObjectHistoryChangeEvent,
 } from "./types";
+import {
+  ObjectHistoryStore,
+  LocalStorageObjectHistoryAdapter,
+  extractObjectId,
+} from "./objectHistory";
 import { computeLabelPlacements } from "./labelCollision";
 import {
   DIMENSION_TOOL_FIELDS,
@@ -224,6 +238,16 @@ export class GeoEditor implements IControl {
   private boundLabelMapMove: (() => void) | null = null;
   private activeLabelDragCleanup: (() => void) | null = null;
   private suppressedNativeLabelLayers = new Map<string, unknown>();
+
+  // Persistent per-object editing history (Issue #78)
+  private objectHistoryStore: ObjectHistoryStore;
+  private objectHistoryPanelEl: HTMLDivElement | null = null;
+  private lastObjectHistoryConflict: {
+    objectId: string;
+    targetVersion: number;
+    reason: string;
+    permissionDenied?: boolean;
+  } | null = null;
   // The snapping helper change Geoman is still running, and whether snapping
   // was re-applied while it ran (see applyGeomanSnappingMode).
   private snappingModeChange: Promise<void> | null = null;
@@ -343,6 +367,17 @@ export class GeoEditor implements IControl {
       options.snapTargets !== undefined || options.snapTolerance !== undefined;
     this.exactDimensionUnit = this.options.exactDimensionUnit || "m";
     this.labelCollisionEnabled = Boolean(this.options.labelCollisionAvoidance);
+    this.objectHistoryStore = new ObjectHistoryStore({
+      actor: this.options.objectHistoryActor,
+      permissionPolicy: this.options.objectHistoryPermissionPolicy,
+      storageAdapter:
+        this.options.objectHistoryStorageAdapter ??
+        (this.options.objectHistoryStorageKey
+          ? new LocalStorageObjectHistoryAdapter(
+              this.options.objectHistoryStorageKey,
+            )
+          : undefined),
+    });
     this.topologyEnabled = this.options.topologyEnabled;
 
     // Initialize vector layer targets for cross-layer copy/cut/paste/move
@@ -483,6 +518,7 @@ export class GeoEditor implements IControl {
     this.closeDimensionsPanel();
     this.clearExactDimensionsPreview();
     this.removeLabelCollisionHandler();
+    this.closeObjectHistoryPanel();
     this.unsubscribeHistoryAdapter?.();
     this.unsubscribeHistoryAdapter = null;
     this.removeKeyboardShortcuts();
@@ -2610,6 +2646,9 @@ export class GeoEditor implements IControl {
       geomanData: resolvedGeomanData?.[i] ?? undefined,
     }));
     this.updateSelectionHighlight();
+    if (this.objectHistoryPanelEl) {
+      this.renderObjectHistoryPanelContents();
+    }
     this.options.onSelectionChange?.(features);
     this.logSelectedFeatureCollection("selected");
 
@@ -2684,6 +2723,9 @@ export class GeoEditor implements IControl {
     this.updateSelectionHighlight();
     this.hideFeaturePropertiesPopup();
     this.hideAttributePanel();
+    if (this.objectHistoryPanelEl) {
+      this.renderObjectHistoryPanelContents();
+    }
     this.options.onSelectionChange?.([]);
     this.logSelectedFeatureCollection("selected");
   }
@@ -3378,6 +3420,13 @@ export class GeoEditor implements IControl {
         newProperties,
       );
       this.refreshLabelLayoutIfActive();
+    }
+    if (this.options.persistObjectHistory && this.currentEditingFeature) {
+      this.recordFeatureVersion(
+        this.currentEditingFeature,
+        "Updated attributes",
+        "local",
+      );
     }
 
     // Fire callback
@@ -5353,7 +5402,8 @@ export class GeoEditor implements IControl {
       this.options.showLockButton ||
       this.options.showSnapSettings ||
       this.options.showDimensionsButton ||
-      this.options.showLabelCollisionButton
+      this.options.showLabelCollisionButton ||
+      this.options.showObjectHistoryButton
     ) {
       const helperGroup = this.createHelperToolsGroup();
       toolsWrapper.appendChild(helperGroup);
@@ -5641,6 +5691,21 @@ export class GeoEditor implements IControl {
       buttons.appendChild(labelBtn);
     }
 
+    if (this.options.showObjectHistoryButton) {
+      const objHistoryBtn = document.createElement("button");
+      objHistoryBtn.className = `${CSS_PREFIX}-tool-button`;
+      objHistoryBtn.dataset.helper = "object-history";
+      objHistoryBtn.setAttribute("aria-label", "Object version history");
+      objHistoryBtn.title = "Inspect persistent per-object version history";
+      objHistoryBtn.innerHTML =
+        '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z" fill="currentColor"/></svg>';
+      objHistoryBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.toggleObjectHistoryPanel();
+      });
+      buttons.appendChild(objHistoryBtn);
+    }
+
     group.appendChild(buttons);
     return group;
   }
@@ -5881,6 +5946,27 @@ export class GeoEditor implements IControl {
       featureCollection,
     )) as GeomanImportResult;
 
+    // Reconcile persistent per-object version history & detect external edits
+    if (this.options.persistObjectHistory) {
+      for (const loadedFeature of featureCollection.features) {
+        const reconciled = this.objectHistoryStore.reconcileFeature(loadedFeature);
+        if (reconciled.objectId && reconciled.revision) {
+          const rec = this.objectHistoryStore.getRecord(reconciled.objectId);
+          if (rec) {
+            this.emitObjectHistoryChange({
+              objectId: reconciled.objectId,
+              reason: reconciled.externalEditDetected ? "external_edit" : "record",
+              revision: reconciled.revision,
+              record: rec,
+            });
+          }
+        }
+      }
+      if (this.objectHistoryPanelEl) {
+        this.renderObjectHistoryPanelContents();
+      }
+    }
+
     const result: GeoJsonLoadResult = {
       features: featureCollection.features,
       count: resolveImportedCount(
@@ -5978,7 +6064,24 @@ export class GeoEditor implements IControl {
    * @returns Result of the save operation
    */
   saveGeoJson(filename?: string): GeoJsonSaveResult {
-    const featureCollection = this.getFeatures();
+    const rawCollection = this.getFeatures();
+    const featureCollection: FeatureCollection = this.options.persistObjectHistory
+      ? {
+          type: "FeatureCollection",
+          features: rawCollection.features.map((f) => {
+            // Ensure current state is recorded before serializing embedded history
+            const id = extractObjectId(f);
+            if (id && !this.objectHistoryStore.getRecord(id)) {
+              this.objectHistoryStore.recordRevision(f, {
+                objectId: id,
+                source: "local",
+                summary: `Saved ${f.geometry?.type ?? "Feature"}`,
+              });
+            }
+            return this.objectHistoryStore.embedHistoryIntoFeature(f);
+          }),
+        }
+      : rawCollection;
     const saveFilename =
       filename || this.options.saveFilename || "features.geojson";
 
@@ -7380,6 +7483,437 @@ export class GeoEditor implements IControl {
     }
   }
 
+  // ============================================================================
+  // Persistent Per-Object Editing History (Issue #78)
+  // ============================================================================
+
+  getFeatureHistory(featureId: string): FeatureHistoryRecord | null {
+    return this.objectHistoryStore.getRecord(featureId);
+  }
+
+  getAllFeatureHistories(): Record<string, FeatureHistoryRecord> {
+    return this.objectHistoryStore.getAllRecords();
+  }
+
+  setObjectHistoryActor(actor: ObjectHistoryActor): void {
+    this.objectHistoryStore.setActor(actor);
+  }
+
+  getObjectHistoryActor(): ObjectHistoryActor {
+    return this.objectHistoryStore.getActor();
+  }
+
+  setObjectHistoryPermissionPolicy(
+    policy: ObjectHistoryPermissionPolicy,
+  ): void {
+    this.objectHistoryStore.setPermissionPolicy(policy);
+  }
+
+  exportObjectHistory(): FeatureHistoryStoreData {
+    return this.objectHistoryStore.exportData();
+  }
+
+  importObjectHistory(data: FeatureHistoryStoreData): void {
+    this.objectHistoryStore.importData(data);
+    for (const [objectId, record] of Object.entries(
+      this.objectHistoryStore.getAllRecords(),
+    )) {
+      this.emitObjectHistoryChange({ objectId, reason: "import", record });
+    }
+    if (this.objectHistoryPanelEl) {
+      this.renderObjectHistoryPanelContents();
+    }
+  }
+
+  /**
+   * Explicitly record a version snapshot for a feature in persistent per-object history.
+   */
+  recordFeatureVersion(
+    feature: Feature,
+    summary?: string,
+    source: FeatureRevisionSource = "local",
+    actor?: ObjectHistoryActor,
+  ): FeatureRevision | null {
+    const objectId = extractObjectId(feature);
+    if (!objectId) return null;
+    const rev = this.objectHistoryStore.recordRevision(feature, {
+      objectId,
+      summary,
+      source,
+      actor,
+    });
+    if (rev) {
+      const record = this.objectHistoryStore.getRecord(objectId);
+      if (record) {
+        this.emitObjectHistoryChange({
+          objectId,
+          reason: source === "external" ? "external_edit" : "record",
+          revision: rev,
+          record,
+        });
+      }
+      if (this.objectHistoryPanelEl) {
+        this.renderObjectHistoryPanelContents();
+      }
+    }
+    return rev;
+  }
+
+  /**
+   * Reconcile an externally modified feature against its recorded per-object history.
+   * Appends an "external" revision if its geometry or user properties diverged.
+   */
+  reconcileFeatureExternalEdit(
+    feature: Feature,
+    actor?: ObjectHistoryActor,
+  ): FeatureRevision | null {
+    const res = this.objectHistoryStore.reconcileFeature(feature, actor);
+    if (res.objectId && res.revision) {
+      const record = this.objectHistoryStore.getRecord(res.objectId);
+      if (record) {
+        this.emitObjectHistoryChange({
+          objectId: res.objectId,
+          reason: res.externalEditDetected ? "external_edit" : "record",
+          revision: res.revision,
+          record,
+        });
+      }
+      if (this.objectHistoryPanelEl) {
+        this.renderObjectHistoryPanelContents();
+      }
+    }
+    return res.revision;
+  }
+
+  /**
+   * Revert a feature to a historical version with external-edit reconciliation,
+   * conflict detection/resolution ('abort' | 'force' | 'branch'), and permission enforcement.
+   */
+  revertFeatureToVersion(
+    featureId: string,
+    version: number,
+    options: RevertFeatureOptions = {},
+  ): RevertFeatureResult {
+    const id = String(featureId);
+    const strategy = options.onConflict ?? "abort";
+    if (this.isLayerLocked()) {
+      return {
+        success: false,
+        objectId: id,
+        strategy,
+        error: "Active layer is locked",
+      };
+    }
+
+    const found = this.findLiveGeomanFeatureByObjectId(id);
+    const liveFeature = found?.feature ?? null;
+    const result = this.objectHistoryStore.prepareRevert(
+      id,
+      version,
+      liveFeature,
+      options,
+    );
+
+    if (!result.success || !result.feature) {
+      if (result.conflict || result.permissionDenied) {
+        this.lastObjectHistoryConflict = {
+          objectId: id,
+          targetVersion: version,
+          reason: result.error ?? "Conflict detected",
+          permissionDenied: result.permissionDenied,
+        };
+      }
+      if (this.objectHistoryPanelEl) {
+        this.renderObjectHistoryPanelContents();
+      }
+      return result;
+    }
+
+    this.lastObjectHistoryConflict = null;
+    const appliedFeature = result.feature;
+
+    if (this.geoman) {
+      const wasComposite = this.isPerformingCompositeOperation;
+      this.isPerformingCompositeOperation = true;
+      try {
+        if (result.strategy === "branch" || !found) {
+          const context = this.getCommandContext();
+          const imported = context
+            ? context.featuresApi.importGeoJsonFeature(appliedFeature)
+            : this.geoman.features.importGeoJsonFeature(appliedFeature);
+          if (context) {
+            const cmd = new CreateFeatureCommand(appliedFeature, context);
+            if (imported) cmd.trackImported(imported);
+            this.recordHistoryCommand(cmd);
+          }
+        } else {
+          const prevSnapshot = turf.clone(found.feature);
+          if (typeof found.geomanData.updateGeometry === "function") {
+            found.geomanData.updateGeometry(appliedFeature.geometry);
+          } else if (
+            typeof found.geomanData.updateGeoJsonGeometry === "function"
+          ) {
+            found.geomanData.updateGeoJsonGeometry(appliedFeature.geometry);
+          } else {
+            this.deleteGeomanFeatureData(found.geomanData, id);
+            this.geoman.features.importGeoJsonFeature(appliedFeature);
+          }
+          this.updateFeatureProperties(
+            found.geomanData,
+            appliedFeature.properties,
+          );
+          const context = this.getCommandContext();
+          if (context) {
+            this.recordHistoryCommand(
+              new EditFeatureCommand(prevSnapshot, appliedFeature, context),
+            );
+          }
+          this.options.onFeatureEdit?.(appliedFeature, prevSnapshot);
+        }
+      } finally {
+        this.isPerformingCompositeOperation = wasComposite;
+      }
+    }
+
+    this.refreshSelectionFromGeoman();
+    this.refreshLabelLayoutIfActive();
+
+    const record = this.objectHistoryStore.getRecord(result.objectId);
+    if (record) {
+      this.emitObjectHistoryChange({
+        objectId: result.objectId,
+        reason: result.strategy === "branch" ? "branch" : "revert",
+        revision: result.revision,
+        record,
+      });
+    }
+    if (this.objectHistoryPanelEl) {
+      this.renderObjectHistoryPanelContents();
+    }
+    return result;
+  }
+
+  toggleObjectHistoryPanel(force?: boolean): void {
+    const shouldOpen =
+      force !== undefined ? force : !this.objectHistoryPanelEl;
+    if (!shouldOpen) {
+      this.closeObjectHistoryPanel();
+      return;
+    }
+    if (!this.container) return;
+    if (!this.objectHistoryPanelEl) {
+      const panel = document.createElement("div");
+      panel.className = `${CSS_PREFIX}-object-history-panel`;
+      panel.setAttribute("role", "dialog");
+      panel.setAttribute("aria-label", "Object version history");
+      panel.addEventListener("mousedown", (e) => e.stopPropagation());
+      panel.addEventListener("click", (e) => e.stopPropagation());
+      this.container.appendChild(panel);
+      this.objectHistoryPanelEl = panel;
+    }
+    this.container
+      .querySelector<HTMLElement>('[data-helper="object-history"]')
+      ?.classList.add(`${CSS_PREFIX}-tool-button--active`);
+    this.renderObjectHistoryPanelContents();
+  }
+
+  closeObjectHistoryPanel(): void {
+    if (this.objectHistoryPanelEl) {
+      this.objectHistoryPanelEl.remove();
+      this.objectHistoryPanelEl = null;
+    }
+    this.lastObjectHistoryConflict = null;
+    this.container
+      ?.querySelector<HTMLElement>('[data-helper="object-history"]')
+      ?.classList.remove(`${CSS_PREFIX}-tool-button--active`);
+  }
+
+  private findLiveGeomanFeatureByObjectId(
+    objectId: string,
+  ): { geomanData: GeomanFeatureData; feature: Feature } | null {
+    if (!this.geoman) return null;
+    let match: { geomanData: GeomanFeatureData; feature: Feature } | null = null;
+    try {
+      this.geoman.features.forEach((fd) => {
+        if (match) return;
+        const feature = this.getGeomanFeature(fd);
+        if (!feature) return;
+        const candidateId = extractObjectId(feature);
+        if (
+          String(fd.id) === objectId ||
+          candidateId === objectId ||
+          String(feature.id ?? "") === objectId
+        ) {
+          match = { geomanData: fd, feature };
+        }
+      });
+    } catch {
+      return null;
+    }
+    return match;
+  }
+
+  private emitObjectHistoryChange(event: ObjectHistoryChangeEvent): void {
+    this.options.onObjectHistoryChange?.(structuredClone(event));
+    if (this.map && typeof this.map.getContainer === "function") {
+      this.emitEvent("gm:objecthistorychange", structuredClone(event));
+    }
+  }
+
+  private renderObjectHistoryPanelContents(): void {
+    const panel = this.objectHistoryPanelEl;
+    if (!panel) return;
+    panel.innerHTML = "";
+
+    const header = document.createElement("div");
+    header.className = `${CSS_PREFIX}-object-history-header`;
+    const title = document.createElement("span");
+    title.textContent = "Object Version History";
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = `${CSS_PREFIX}-object-history-close`;
+    closeBtn.setAttribute("aria-label", "Close object version history");
+    closeBtn.textContent = "×";
+    closeBtn.addEventListener("click", () => this.closeObjectHistoryPanel());
+    header.appendChild(title);
+    header.appendChild(closeBtn);
+    panel.appendChild(header);
+
+    const selected = this.state.selectedFeatures[0];
+    let targetObjectId: string | null = selected
+      ? extractObjectId(selected.feature) ?? selected.id
+      : null;
+
+    // Fallback to the first tracked record when nothing is currently selected
+    if (!targetObjectId) {
+      const allIds = Object.keys(this.objectHistoryStore.getAllRecords());
+      if (allIds.length === 1) {
+        targetObjectId = allIds[0];
+      }
+    }
+
+    if (!targetObjectId) {
+      const empty = document.createElement("div");
+      empty.className = `${CSS_PREFIX}-dimensions-hint`;
+      empty.textContent =
+        "Select a feature to inspect its persistent version history and revert changes.";
+      panel.appendChild(empty);
+      return;
+    }
+
+    const record = this.objectHistoryStore.getRecord(targetObjectId);
+    if (!record || record.revisions.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = `${CSS_PREFIX}-dimensions-hint`;
+      empty.textContent = `No recorded versions yet for "${targetObjectId}".`;
+      panel.appendChild(empty);
+      return;
+    }
+
+    if (
+      this.lastObjectHistoryConflict &&
+      this.lastObjectHistoryConflict.objectId === targetObjectId
+    ) {
+      const c = this.lastObjectHistoryConflict;
+      const banner = document.createElement("div");
+      banner.className = `${CSS_PREFIX}-object-history-conflict`;
+      banner.dataset.conflictBanner = "true";
+      const msg = document.createElement("div");
+      msg.textContent = c.permissionDenied
+        ? `Permission denied: ${c.reason}`
+        : `Conflict detected: ${c.reason}`;
+      banner.appendChild(msg);
+
+      if (!c.permissionDenied) {
+        const actions = document.createElement("div");
+        actions.className = `${CSS_PREFIX}-object-history-actions`;
+
+        const forceBtn = document.createElement("button");
+        forceBtn.type = "button";
+        forceBtn.className = `${CSS_PREFIX}-object-history-btn ${CSS_PREFIX}-object-history-btn--warn`;
+        forceBtn.dataset.resolveConflict = "force";
+        forceBtn.textContent = "Force Revert";
+        forceBtn.addEventListener("click", () => {
+          this.revertFeatureToVersion(c.objectId, c.targetVersion, {
+            onConflict: "force",
+          });
+        });
+
+        const branchBtn = document.createElement("button");
+        branchBtn.type = "button";
+        branchBtn.className = `${CSS_PREFIX}-object-history-btn`;
+        branchBtn.dataset.resolveConflict = "branch";
+        branchBtn.textContent = "Create Branch";
+        branchBtn.addEventListener("click", () => {
+          this.revertFeatureToVersion(c.objectId, c.targetVersion, {
+            onConflict: "branch",
+          });
+        });
+
+        actions.appendChild(forceBtn);
+        actions.appendChild(branchBtn);
+        banner.appendChild(actions);
+      }
+
+      panel.appendChild(banner);
+    }
+
+    const list = document.createElement("div");
+    list.className = `${CSS_PREFIX}-object-history-list`;
+
+    // Show newest revision first
+    const ordered = [...record.revisions].reverse();
+    for (const rev of ordered) {
+      const isHead = rev.revisionId === record.headRevisionId;
+      const item = document.createElement("div");
+      item.className = `${CSS_PREFIX}-object-history-item${rev.source === "external" ? ` ${CSS_PREFIX}-object-history-item--external` : ""}`;
+      item.dataset.version = String(rev.version);
+      item.dataset.source = rev.source;
+
+      const meta = document.createElement("div");
+      meta.className = `${CSS_PREFIX}-object-history-meta`;
+      const verLabel = document.createElement("strong");
+      verLabel.textContent = isHead ? `v${rev.version} (Current)` : `v${rev.version}`;
+      const badge = document.createElement("span");
+      badge.className = `${CSS_PREFIX}-object-history-badge ${CSS_PREFIX}-object-history-badge--${rev.source}`;
+      badge.textContent = rev.source;
+      meta.appendChild(verLabel);
+      meta.appendChild(badge);
+      item.appendChild(meta);
+
+      const summary = document.createElement("div");
+      summary.className = `${CSS_PREFIX}-object-history-summary`;
+      summary.textContent = rev.summary;
+      item.appendChild(summary);
+
+      const actorEl = document.createElement("div");
+      actorEl.className = `${CSS_PREFIX}-object-history-actor`;
+      actorEl.textContent = `By ${rev.actor.name || rev.actor.id}${rev.actor.role ? ` (${rev.actor.role})` : ""}`;
+      item.appendChild(actorEl);
+
+      if (!isHead) {
+        const actions = document.createElement("div");
+        actions.className = `${CSS_PREFIX}-object-history-actions`;
+        const revertBtn = document.createElement("button");
+        revertBtn.type = "button";
+        revertBtn.className = `${CSS_PREFIX}-object-history-btn ${CSS_PREFIX}-object-history-btn--primary`;
+        revertBtn.dataset.revertVersion = String(rev.version);
+        revertBtn.textContent = `Revert to v${rev.version}`;
+        revertBtn.addEventListener("click", () => {
+          this.revertFeatureToVersion(targetObjectId!, rev.version, {
+            onConflict: "abort",
+          });
+        });
+        actions.appendChild(revertBtn);
+        item.appendChild(actions);
+      }
+
+      list.appendChild(item);
+    }
+
+    panel.appendChild(list);
+  }
+
   private applyGeomanSnappingMode(): void {
     if (!this.geoman) {
       return;
@@ -8755,6 +9289,13 @@ export class GeoEditor implements IControl {
    * Record a create operation in history.
    */
   private recordCreateOperation(feature: Feature): void {
+    if (this.options.persistObjectHistory && !this.isExecutingHistory()) {
+      this.recordFeatureVersion(
+        feature,
+        `Created ${feature.geometry?.type ?? "Feature"}`,
+        "local",
+      );
+    }
     if (
       !this.getActiveHistory() ||
       this.isExecutingHistory() ||
@@ -8777,6 +9318,21 @@ export class GeoEditor implements IControl {
    * Record an edit operation in history.
    */
   private recordEditOperation(oldFeature: Feature, newFeature: Feature): void {
+    if (this.options.persistObjectHistory && !this.isExecutingHistory()) {
+      const id = extractObjectId(newFeature) ?? extractObjectId(oldFeature);
+      if (id && !this.objectHistoryStore.getRecord(id)) {
+        this.objectHistoryStore.recordRevision(oldFeature, {
+          objectId: id,
+          summary: `Initial ${oldFeature.geometry?.type ?? "Feature"}`,
+          source: "local",
+        });
+      }
+      this.recordFeatureVersion(
+        newFeature,
+        `Edited ${newFeature.geometry?.type ?? "Feature"}`,
+        "local",
+      );
+    }
     if (
       !this.getActiveHistory() ||
       this.isExecutingHistory() ||

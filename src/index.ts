@@ -78,7 +78,24 @@ export type {
   LabelCollisionOptions,
   LabelPlacement,
   LabelPlacementResult,
+  // Persistent per-object editing history types
+  FeatureRevisionSource,
+  ConflictResolutionStrategy,
+  ObjectHistoryActor,
+  FeatureRevision,
+  FeatureHistoryRecord,
+  FeatureHistoryStoreData,
+  ObjectHistoryStorageAdapter,
+  ObjectHistoryPermissionPolicy,
+  RevertConflictInfo,
+  RevertFeatureOptions,
+  RevertFeatureResult,
+  ObjectHistoryChangeEvent,
 } from "./lib/core/types";
+export {
+  ObjectHistoryStore,
+  LocalStorageObjectHistoryAdapter,
+} from "./lib/core/objectHistory";
 
 // Feature exports
 export type { RingLocation } from "./lib/features/DeleteRingFeature";

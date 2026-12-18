@@ -1514,3 +1514,155 @@
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
   cursor: help;
 }
+
+/* ============================================================================
+   Persistent Per-Object Version History Panel (Issue #78)
+   ============================================================================ */
+
+.geo-editor-object-history-panel {
+  position: absolute;
+  top: 0;
+  left: calc(100% + 8px);
+  z-index: 1004;
+  width: 310px;
+  max-height: 420px;
+  overflow-y: auto;
+  background: #fff;
+  border: 1px solid #d0d7de;
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+  padding: 10px 12px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 12px;
+  color: #222;
+}
+
+.geo-editor-object-history-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 600;
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid #eee;
+}
+
+.maplibregl-ctrl-group button.geo-editor-object-history-close,
+.geo-editor-object-history-close {
+  width: auto;
+  height: auto;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+  color: #666;
+  padding: 2px 4px;
+}
+
+.geo-editor-object-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.geo-editor-object-history-item {
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+  padding: 7px 9px;
+  background: #f9fafb;
+}
+
+.geo-editor-object-history-item--external {
+  border-color: #f59e0b;
+  background: #fffbeb;
+}
+
+.geo-editor-object-history-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 3px;
+}
+
+.geo-editor-object-history-badge {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #e5e7eb;
+  color: #374151;
+  text-transform: uppercase;
+}
+
+.geo-editor-object-history-badge--external {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.geo-editor-object-history-badge--revert {
+  background: #dbeafe;
+  color: #1e40af;
+}
+
+.geo-editor-object-history-badge--branch {
+  background: #d1fae5;
+  color: #065f46;
+}
+
+.geo-editor-object-history-summary {
+  font-weight: 500;
+  color: #111827;
+  margin-bottom: 2px;
+}
+
+.geo-editor-object-history-actor {
+  font-size: 11px;
+  color: #6b7280;
+}
+
+.geo-editor-object-history-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.maplibregl-ctrl-group button.geo-editor-object-history-btn,
+.geo-editor-object-history-btn {
+  width: auto;
+  height: auto;
+  padding: 3px 8px;
+  border: 1px solid #d0d7de;
+  border-radius: 4px;
+  background: #fff;
+  color: #1f2937;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.maplibregl-ctrl-group button.geo-editor-object-history-btn--primary,
+.geo-editor-object-history-btn--primary {
+  background: #2563eb !important;
+  border-color: #2563eb !important;
+  color: #fff !important;
+}
+
+.maplibregl-ctrl-group button.geo-editor-object-history-btn--warn,
+.geo-editor-object-history-btn--warn {
+  background: #d97706 !important;
+  border-color: #d97706 !important;
+  color: #fff !important;
+}
+
+.geo-editor-object-history-conflict {
+  margin-bottom: 8px;
+  padding: 8px;
+  border-radius: 6px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+  font-size: 11px;
+}

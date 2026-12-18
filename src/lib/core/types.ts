@@ -153,6 +153,20 @@ export interface GeoEditorOptions {
   showLabelCollisionButton?: boolean;
   /** Callback fired when label collision layout updates */
   onLabelLayoutChange?: (result: LabelPlacementResult) => void;
+  /** Enable persistent per-object versioned editing history surviving save/reopen (default: true) */
+  persistObjectHistory?: boolean;
+  /** Current actor identity for per-object version attribution and permissions */
+  objectHistoryActor?: ObjectHistoryActor;
+  /** Permission policy controlling who may revert or force-resolve conflicts */
+  objectHistoryPermissionPolicy?: ObjectHistoryPermissionPolicy;
+  /** Optional localStorage key for automatically persisting per-object editing history */
+  objectHistoryStorageKey?: string;
+  /** Custom persistence adapter for per-object editing history */
+  objectHistoryStorageAdapter?: ObjectHistoryStorageAdapter;
+  /** Show the per-object version history inspector button in the toolbar (default: true) */
+  showObjectHistoryButton?: boolean;
+  /** Callback fired when an object's persistent version history changes */
+  onObjectHistoryChange?: (event: ObjectHistoryChangeEvent) => void;
   /** Expose Geoman's selected snap target (opt-in, tested with Geoman Free 0.9.1 and 0.10.10). */
   snapEventsEnabled?: boolean;
   /** Called for each resolved snap preview; this does not mean a vertex was committed. */
@@ -283,6 +297,11 @@ export type GeoEditorOptionsRequired = Required<
     | "onExactDimensionApply"
     | "labelCollisionOptions"
     | "onLabelLayoutChange"
+    | "objectHistoryActor"
+    | "objectHistoryPermissionPolicy"
+    | "objectHistoryStorageKey"
+    | "objectHistoryStorageAdapter"
+    | "onObjectHistoryChange"
   >
 > & {
   attributeSchema: AttributeSchema | undefined;
@@ -307,6 +326,13 @@ export type GeoEditorOptionsRequired = Required<
     | undefined;
   labelCollisionOptions: Omit<LabelCollisionOptions, "enabled"> | undefined;
   onLabelLayoutChange: ((result: LabelPlacementResult) => void) | undefined;
+  objectHistoryActor: ObjectHistoryActor | undefined;
+  objectHistoryPermissionPolicy: ObjectHistoryPermissionPolicy | undefined;
+  objectHistoryStorageKey: string | undefined;
+  objectHistoryStorageAdapter: ObjectHistoryStorageAdapter | undefined;
+  onObjectHistoryChange:
+    | ((event: ObjectHistoryChangeEvent) => void)
+    | undefined;
 };
 
 // ============================================================================
@@ -562,6 +588,7 @@ export interface GeoEditorEventMap {
   "gm:snapfeedback": SnapMatch | null;
   "gm:exactdimensionapply": ExactDimensionApplyResult;
   "gm:labellayoutchange": LabelPlacementResult;
+  "gm:objecthistorychange": ObjectHistoryChangeEvent;
 }
 
 export type GeoEditorEventType = keyof GeoEditorEventMap;
@@ -982,4 +1009,98 @@ export interface LabelPlacementResult {
   movedCount: number;
   hiddenCount: number;
   manualCount: number;
+}
+
+// ============================================================================
+// Persistent Per-Object Editing History Types (Issue #78)
+// ============================================================================
+
+export type FeatureRevisionSource = "local" | "external" | "revert" | "branch";
+
+export type ConflictResolutionStrategy = "abort" | "force" | "branch";
+
+export interface ObjectHistoryActor {
+  id: string;
+  name?: string;
+  role?: "viewer" | "editor" | "admin" | "owner" | string;
+}
+
+export interface FeatureRevision {
+  version: number;
+  revisionId: string;
+  parentRevisionId: string | null;
+  timestamp: string;
+  actor: ObjectHistoryActor;
+  source: FeatureRevisionSource;
+  summary: string;
+  contentHash: string;
+  snapshot: {
+    geometry: Geometry;
+    properties: Record<string, unknown>;
+  };
+}
+
+export interface FeatureHistoryRecord {
+  objectId: string;
+  revisions: FeatureRevision[];
+  headRevisionId: string | null;
+  hasExternalEdits: boolean;
+}
+
+export interface FeatureHistoryStoreData {
+  schemaVersion: 1;
+  updatedAt: string;
+  records: Record<string, FeatureHistoryRecord>;
+}
+
+export interface ObjectHistoryStorageAdapter {
+  load(): FeatureHistoryStoreData | null;
+  save(data: FeatureHistoryStoreData): void;
+}
+
+export interface ObjectHistoryPermissionPolicy {
+  /** When true, only admin/owner roles may force-revert conflicting external/other-user edits */
+  restrictForceRevertToAdmin?: boolean;
+  canRevert?: (context: {
+    actor: ObjectHistoryActor;
+    featureId: string;
+    targetRevision: FeatureRevision;
+    record: FeatureHistoryRecord;
+    hasConflict: boolean;
+    strategy: ConflictResolutionStrategy;
+  }) => boolean | { allowed: boolean; reason?: string };
+}
+
+export interface RevertConflictInfo {
+  detected: boolean;
+  reason: string;
+  currentHeadRevisionId: string;
+  interveningRevisions: FeatureRevision[];
+}
+
+export interface RevertFeatureOptions {
+  /** How to handle conflicts with external or other-user edits (default: 'abort') */
+  onConflict?: ConflictResolutionStrategy;
+  /** Optional optimistic concurrency head revision check */
+  expectedHeadRevisionId?: string;
+  /** Override acting user for this revert */
+  actor?: ObjectHistoryActor;
+}
+
+export interface RevertFeatureResult {
+  success: boolean;
+  objectId: string;
+  strategy: ConflictResolutionStrategy;
+  feature?: Feature;
+  revision?: FeatureRevision;
+  conflict?: RevertConflictInfo;
+  permissionDenied?: boolean;
+  error?: string;
+}
+
+export interface ObjectHistoryChangeEvent {
+  objectId: string;
+  reason: "record" | "external_edit" | "revert" | "branch" | "import";
+  revision?: FeatureRevision;
+  record: FeatureHistoryRecord;
 }
