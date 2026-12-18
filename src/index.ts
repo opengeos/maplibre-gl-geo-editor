@@ -43,6 +43,8 @@ export type {
   HistoryOperationType,
   Command,
   HistoryState,
+  HistoryAdapter,
+  HistoryChangeEvent,
   // Attribute editing types
   AttributeFieldType,
   AttributeFieldDefinition,

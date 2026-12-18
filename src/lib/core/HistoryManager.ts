@@ -1,25 +1,49 @@
-import type { Command, HistoryState } from './types';
+import type { Command, HistoryAdapter, HistoryState } from './types';
 
 /**
  * HistoryManager - Manages undo/redo functionality using the Command Pattern.
  * Maintains two stacks (undo and redo) and provides methods to record,
- * undo, and redo commands.
+ * undo, and redo commands. Implements {@link HistoryAdapter} so a single
+ * instance can be shared between a host application and GeoEditor.
  */
-export class HistoryManager {
+export class HistoryManager implements HistoryAdapter {
   private undoStack: Command[] = [];
   private redoStack: Command[] = [];
   private maxSize: number;
   private isExecuting: boolean = false;
+  private revision: number = 0;
   private onHistoryChange?: (canUndo: boolean, canRedo: boolean) => void;
+  private subscribers = new Set<(state: HistoryState) => void>();
 
   /**
    * Create a new HistoryManager.
    * @param maxSize - Maximum number of history entries (default: 50)
    * @param onHistoryChange - Callback when history state changes
    */
-  constructor(maxSize: number = 50, onHistoryChange?: (canUndo: boolean, canRedo: boolean) => void) {
+  constructor(
+    maxSize: number = 50,
+    onHistoryChange?: (canUndo: boolean, canRedo: boolean) => void,
+  ) {
     this.maxSize = maxSize;
     this.onHistoryChange = onHistoryChange;
+  }
+
+  /**
+   * Subscribe to history state changes.
+   * @returns Unsubscribe function
+   */
+  subscribe(listener: (state: HistoryState) => void): () => void {
+    this.subscribers.add(listener);
+    return () => {
+      this.subscribers.delete(listener);
+    };
+  }
+
+  /**
+   * Monotonic revision incremented on every record, undo, redo, or clear.
+   */
+  getRevision(): number {
+    return this.revision;
   }
 
   /**
@@ -42,6 +66,7 @@ export class HistoryManager {
 
     // Clear redo stack when a new action is performed
     this.redoStack = [];
+    this.revision++;
 
     this.notifyChange();
   }
@@ -51,7 +76,7 @@ export class HistoryManager {
    * @returns true if undo was successful, false if nothing to undo
    */
   undo(): boolean {
-    if (!this.canUndo()) {
+    if (!this.canUndo() || this.isExecuting) {
       return false;
     }
 
@@ -60,11 +85,16 @@ export class HistoryManager {
     this.isExecuting = true;
     try {
       command.undo();
+    } catch (error) {
+      // Restore the command on failure so the stack stays consistent.
+      this.undoStack.push(command);
+      throw error;
     } finally {
       this.isExecuting = false;
     }
 
     this.redoStack.push(command);
+    this.revision++;
     this.notifyChange();
 
     return true;
@@ -75,7 +105,7 @@ export class HistoryManager {
    * @returns true if redo was successful, false if nothing to redo
    */
   redo(): boolean {
-    if (!this.canRedo()) {
+    if (!this.canRedo() || this.isExecuting) {
       return false;
     }
 
@@ -84,11 +114,16 @@ export class HistoryManager {
     this.isExecuting = true;
     try {
       command.execute();
+    } catch (error) {
+      // Restore the command on failure so the stack stays consistent.
+      this.redoStack.push(command);
+      throw error;
     } finally {
       this.isExecuting = false;
     }
 
     this.undoStack.push(command);
+    this.revision++;
     this.notifyChange();
 
     return true;
@@ -132,8 +167,12 @@ export class HistoryManager {
    * Clear all history.
    */
   clear(): void {
+    if (this.undoStack.length === 0 && this.redoStack.length === 0) {
+      return;
+    }
     this.undoStack = [];
     this.redoStack = [];
+    this.revision++;
     this.notifyChange();
   }
 
@@ -161,8 +200,12 @@ export class HistoryManager {
    * Notify listeners of history state change.
    */
   private notifyChange(): void {
+    const state = this.getState();
     if (this.onHistoryChange) {
-      this.onHistoryChange(this.canUndo(), this.canRedo());
+      this.onHistoryChange(state.canUndo, state.canRedo);
+    }
+    for (const subscriber of this.subscribers) {
+      subscriber(state);
     }
   }
 }

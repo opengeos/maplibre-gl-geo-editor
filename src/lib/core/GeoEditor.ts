@@ -31,6 +31,9 @@ import type {
   ScaleHandlePosition,
   GeoJsonLoadResult,
   GeoJsonSaveResult,
+  Command,
+  HistoryAdapter,
+  HistoryChangeEvent,
   HistoryState,
   AttributeFieldDefinition,
   AttributeSchema,
@@ -188,6 +191,10 @@ export class GeoEditor implements IControl {
 
   // History management (undo/redo)
   private historyManager: HistoryManager | null = null;
+  private historyAdapter: HistoryAdapter | null = null;
+  private unsubscribeHistoryAdapter: (() => void) | null = null;
+  private isExecutingExternalHistory: boolean = false;
+  private historyRevision: number = 0;
   // Feature geometry as it was when the pointer went down, keyed by Geoman
   // id, and the edits Geoman has started but not finished.
   private editBaseline = new Map<string, Feature>();
@@ -246,8 +253,10 @@ export class GeoEditor implements IControl {
     this.freehandFeature = new FreehandFeature();
     this.deleteRingFeature = new DeleteRingFeature();
 
-    // Initialize history manager if enabled
-    if (this.options.enableHistory !== false) {
+    // Initialize history management (shared adapter or internal HistoryManager)
+    if (this.options.historyAdapter) {
+      this.setHistoryAdapter(this.options.historyAdapter);
+    } else if (this.options.enableHistory !== false) {
       this.historyManager = new HistoryManager(
         this.options.maxHistorySize,
         (canUndo, canRedo) => {
@@ -317,6 +326,8 @@ export class GeoEditor implements IControl {
   onRemove(): void {
     this.snapObserverRemoved = true;
     this.clearSnapObserver();
+    this.unsubscribeHistoryAdapter?.();
+    this.unsubscribeHistoryAdapter = null;
     this.removeKeyboardShortcuts();
     this.removeSelectionHandler();
     this.removeScaleHandler();
@@ -3713,7 +3724,8 @@ export class GeoEditor implements IControl {
   }
 
   private syncHistoryButtonStates(): void {
-    if (!this.historyManager) return;
+    const history = this.getActiveHistory();
+    if (!history) return;
     this.updateHistoryButtonStates(this.canUndo(), this.canRedo());
   }
 
@@ -4151,7 +4163,7 @@ export class GeoEditor implements IControl {
     }
 
     // History tools group (undo/redo)
-    if (this.historyManager) {
+    if (this.getActiveHistory()) {
       const historyGroup = this.createHistoryToolsGroup();
       toolsWrapper.appendChild(historyGroup);
     }
@@ -5457,15 +5469,194 @@ export class GeoEditor implements IControl {
   // ============================================================================
 
   /**
+   * Return the active history backend: an external shared adapter if configured,
+   * otherwise the internal HistoryManager (or null if history is disabled).
+   */
+  private getActiveHistory(): HistoryAdapter | null {
+    return this.historyAdapter ?? this.historyManager;
+  }
+
+  private isExecutingHistory(): boolean {
+    return (
+      this.isExecutingExternalHistory ||
+      (this.historyManager?.isExecutingCommand() ?? false)
+    );
+  }
+
+  /**
+   * Attach or detach an external shared history adapter (for example, a host
+   * application's global undo/redo stack). When attached, GeoEditor records
+   * commands into the shared adapter, delegates undo/redo to it, and keeps its
+   * toolbar buttons synchronized with external history changes.
+   */
+  setHistoryAdapter(adapter: HistoryAdapter | null): void {
+    this.unsubscribeHistoryAdapter?.();
+    this.unsubscribeHistoryAdapter = null;
+    this.historyAdapter = adapter;
+
+    if (adapter) {
+      if (typeof adapter.subscribe === "function") {
+        this.unsubscribeHistoryAdapter = adapter.subscribe(() => {
+          this.syncHistoryState("external");
+        });
+      }
+      this.syncHistoryState("external");
+    } else if (!this.historyManager && this.options.enableHistory !== false) {
+      this.historyManager = new HistoryManager(
+        this.options.maxHistorySize,
+        (canUndo, canRedo) => {
+          this.updateHistoryButtonStates(canUndo, canRedo);
+          this.options.onHistoryChange?.(canUndo, canRedo);
+        },
+      );
+      this.syncHistoryState("editor");
+    } else {
+      this.syncHistoryState("editor");
+    }
+  }
+
+  /**
+   * Return the currently attached external history adapter, if any.
+   */
+  getHistoryAdapter(): HistoryAdapter | null {
+    return this.historyAdapter;
+  }
+
+  /**
+   * Synchronize GeoEditor's toolbar history controls and listeners with the
+   * current history state (useful when a host application updates its global
+   * undo/redo stack without a `subscribe()` hook).
+   */
+  syncHistoryState(source: "editor" | "external" = "external"): void {
+    const state = this.getHistoryState();
+    const canUndo = this.canUndo();
+    const canRedo = this.canRedo();
+    this.updateHistoryButtonStates(canUndo, canRedo);
+    if (source === "external") {
+      this.options.onHistoryChange?.(canUndo, canRedo);
+    }
+    if (state) {
+      this.emitHistoryStateChange("sync", source);
+    }
+  }
+
+  /**
+   * Notify GeoEditor that an external action (such as a separate global
+   * application undo/redo or layer reset) modified map state outside
+   * GeoEditor's internal history. Clears stale internal history entries so
+   * GeoEditor undo/redo cannot revert a state its stack no longer represents.
+   * No-op when a shared `historyAdapter` is active.
+   */
+  notifyExternalStateChange(reason?: string): void {
+    if (this.historyAdapter || !this.historyManager) {
+      return;
+    }
+    this.historyManager.clear();
+    this.emitHistoryStateChange("invalidate", "external", reason ?? null);
+  }
+
+  private emitHistoryStateChange(
+    action: HistoryChangeEvent["action"],
+    source: "editor" | "external",
+    description?: string | null,
+  ): void {
+    const state = this.getHistoryState();
+    if (!state) return;
+    this.historyRevision++;
+    const event: HistoryChangeEvent = {
+      action,
+      state,
+      revision: this.historyRevision,
+      description:
+        description !== undefined
+          ? description
+          : (this.getActiveHistory()?.getUndoDescription?.() ?? null),
+      source,
+    };
+    this.options.onHistoryStateChange?.(event);
+    if (this.map) {
+      this.emitEvent("gm:historychange", event);
+    }
+  }
+
+  /**
+   * Wrap a command before handing it to an external shared history adapter so
+   * that host-initiated global undo/redo suppresses recursive re-recording and
+   * keeps selection highlights synchronized.
+   */
+  private wrapCommandForExternalHistory(command: Command): Command {
+    return {
+      description: command.description,
+      type: command.type,
+      execute: () => {
+        this.isExecutingExternalHistory = true;
+        try {
+          command.execute();
+        } finally {
+          this.isExecutingExternalHistory = false;
+        }
+        this.refreshSelectionFromGeoman();
+      },
+      undo: () => {
+        this.isExecutingExternalHistory = true;
+        try {
+          command.undo();
+        } finally {
+          this.isExecutingExternalHistory = false;
+        }
+        this.refreshSelectionFromGeoman();
+      },
+    };
+  }
+
+  private recordHistoryCommand(command: Command): void {
+    const history = this.getActiveHistory();
+    if (!history || this.isExecutingHistory()) {
+      return;
+    }
+    if (this.historyAdapter) {
+      this.historyAdapter.record(this.wrapCommandForExternalHistory(command));
+      const canUndo = this.canUndo();
+      const canRedo = this.canRedo();
+      this.updateHistoryButtonStates(canUndo, canRedo);
+      this.options.onHistoryChange?.(canUndo, canRedo);
+    } else {
+      history.record(command);
+    }
+    this.emitHistoryStateChange("record", "editor", command.description);
+  }
+
+  /**
    * Undo the last operation.
    * @returns true if undo was successful, false if nothing to undo or async imports are in flight
    */
   undo(): boolean {
-    if (!this.historyManager || this.pendingHistoryImports > 0) {
+    const history = this.getActiveHistory();
+    if (!history || this.pendingHistoryImports > 0 || this.isExecutingHistory()) {
       return false;
     }
-    const undone = this.historyManager.undo();
-    if (undone) this.refreshSelectionFromGeoman();
+    const description = history.getUndoDescription?.() ?? null;
+    let undone: boolean;
+    if (this.historyAdapter) {
+      this.isExecutingExternalHistory = true;
+      try {
+        undone = this.historyAdapter.undo();
+      } finally {
+        this.isExecutingExternalHistory = false;
+      }
+    } else {
+      undone = history.undo();
+    }
+    if (undone) {
+      this.refreshSelectionFromGeoman();
+      if (this.historyAdapter) {
+        const canUndo = this.canUndo();
+        const canRedo = this.canRedo();
+        this.updateHistoryButtonStates(canUndo, canRedo);
+        this.options.onHistoryChange?.(canUndo, canRedo);
+      }
+      this.emitHistoryStateChange("undo", "editor", description);
+    }
     return undone;
   }
 
@@ -5474,11 +5665,32 @@ export class GeoEditor implements IControl {
    * @returns true if redo was successful, false if nothing to redo or async imports are in flight
    */
   redo(): boolean {
-    if (!this.historyManager || this.pendingHistoryImports > 0) {
+    const history = this.getActiveHistory();
+    if (!history || this.pendingHistoryImports > 0 || this.isExecutingHistory()) {
       return false;
     }
-    const redone = this.historyManager.redo();
-    if (redone) this.refreshSelectionFromGeoman();
+    const description = history.getRedoDescription?.() ?? null;
+    let redone: boolean;
+    if (this.historyAdapter) {
+      this.isExecutingExternalHistory = true;
+      try {
+        redone = this.historyAdapter.redo();
+      } finally {
+        this.isExecutingExternalHistory = false;
+      }
+    } else {
+      redone = history.redo();
+    }
+    if (redone) {
+      this.refreshSelectionFromGeoman();
+      if (this.historyAdapter) {
+        const canUndo = this.canUndo();
+        const canRedo = this.canRedo();
+        this.updateHistoryButtonStates(canUndo, canRedo);
+        this.options.onHistoryChange?.(canUndo, canRedo);
+      }
+      this.emitHistoryStateChange("redo", "editor", description);
+    }
     return redone;
   }
 
@@ -5487,7 +5699,7 @@ export class GeoEditor implements IControl {
    */
   canUndo(): boolean {
     if (this.pendingHistoryImports > 0) return false;
-    return this.historyManager?.canUndo() ?? false;
+    return this.getActiveHistory()?.canUndo() ?? false;
   }
 
   /**
@@ -5495,14 +5707,23 @@ export class GeoEditor implements IControl {
    */
   canRedo(): boolean {
     if (this.pendingHistoryImports > 0) return false;
-    return this.historyManager?.canRedo() ?? false;
+    return this.getActiveHistory()?.canRedo() ?? false;
   }
 
   /**
    * Clear all history.
    */
   clearHistory(): void {
-    this.historyManager?.clear();
+    const history = this.getActiveHistory();
+    if (!history) return;
+    history.clear?.();
+    if (this.historyAdapter) {
+      const canUndo = this.canUndo();
+      const canRedo = this.canRedo();
+      this.updateHistoryButtonStates(canUndo, canRedo);
+      this.options.onHistoryChange?.(canUndo, canRedo);
+    }
+    this.emitHistoryStateChange("clear", "editor", null);
   }
 
   /**
@@ -5510,7 +5731,19 @@ export class GeoEditor implements IControl {
    * @returns History state with canUndo, canRedo, and counts, or null if history is disabled
    */
   getHistoryState(): HistoryState | null {
-    return this.historyManager?.getState() ?? null;
+    const history = this.getActiveHistory();
+    if (!history) return null;
+    if (typeof history.getState === "function") {
+      return history.getState();
+    }
+    const canUndo = history.canUndo();
+    const canRedo = history.canRedo();
+    return {
+      canUndo,
+      canRedo,
+      undoCount: canUndo ? 1 : 0,
+      redoCount: canRedo ? 1 : 0,
+    };
   }
 
   /**
@@ -5554,8 +5787,8 @@ export class GeoEditor implements IControl {
    */
   private recordCreateOperation(feature: Feature): void {
     if (
-      !this.historyManager ||
-      this.historyManager.isExecutingCommand() ||
+      !this.getActiveHistory() ||
+      this.isExecutingHistory() ||
       this.isPerformingCompositeOperation ||
       this.consumeSuppressedCreateSignature(feature)
     ) {
@@ -5568,7 +5801,7 @@ export class GeoEditor implements IControl {
     }
 
     const command = new CreateFeatureCommand(feature, context);
-    this.historyManager.record(command);
+    this.recordHistoryCommand(command);
   }
 
   /**
@@ -5576,8 +5809,8 @@ export class GeoEditor implements IControl {
    */
   private recordEditOperation(oldFeature: Feature, newFeature: Feature): void {
     if (
-      !this.historyManager ||
-      this.historyManager.isExecutingCommand() ||
+      !this.getActiveHistory() ||
+      this.isExecutingHistory() ||
       this.isPerformingCompositeOperation
     ) {
       return;
@@ -5589,7 +5822,7 @@ export class GeoEditor implements IControl {
     }
 
     const command = new EditFeatureCommand(oldFeature, newFeature, context);
-    this.historyManager.record(command);
+    this.recordHistoryCommand(command);
   }
 
   /**
@@ -5605,8 +5838,8 @@ export class GeoEditor implements IControl {
     }>,
   ): void {
     if (
-      !this.historyManager ||
-      this.historyManager.isExecutingCommand() ||
+      !this.getActiveHistory() ||
+      this.isExecutingHistory() ||
       this.isPerformingCompositeOperation
     ) {
       return;
@@ -5622,7 +5855,7 @@ export class GeoEditor implements IControl {
           new EditFeatureCommand(edit.oldFeature, edit.newFeature, context),
       ),
     ];
-    this.historyManager.record(
+    this.recordHistoryCommand(
       new CompositeCommand(commands, "Edit shared polygon nodes"),
     );
   }
@@ -5632,8 +5865,8 @@ export class GeoEditor implements IControl {
    */
   private recordDeleteOperation(feature: Feature): void {
     if (
-      !this.historyManager ||
-      this.historyManager.isExecutingCommand() ||
+      !this.getActiveHistory() ||
+      this.isExecutingHistory() ||
       this.isPerformingCompositeOperation
     ) {
       return;
@@ -5645,7 +5878,7 @@ export class GeoEditor implements IControl {
     }
 
     const command = new DeleteFeatureCommand(feature, context);
-    this.historyManager.record(command);
+    this.recordHistoryCommand(command);
   }
 
   /**
@@ -5656,7 +5889,7 @@ export class GeoEditor implements IControl {
     createdFeatures: Feature[],
     description: string,
   ): CreateFeatureCommand[] {
-    if (!this.historyManager || this.historyManager.isExecutingCommand()) {
+    if (!this.getActiveHistory() || this.isExecutingHistory()) {
       return [];
     }
 
@@ -5681,26 +5914,38 @@ export class GeoEditor implements IControl {
     }
 
     const composite = new CompositeCommand(commands, description);
-    this.historyManager.record(composite);
+    this.recordHistoryCommand(composite);
     return createCommands;
   }
 
   /**
-   * Update history button states (enabled/disabled).
+   * Update history button states (enabled/disabled) and action tooltips.
    */
   private updateHistoryButtonStates(canUndo: boolean, canRedo: boolean): void {
+    if (!this.container) return;
     const undoBtn = this.container.querySelector(
       '[data-history="undo"]',
     ) as HTMLButtonElement | null;
     const redoBtn = this.container.querySelector(
       '[data-history="redo"]',
     ) as HTMLButtonElement | null;
+    const history = this.getActiveHistory();
+    const undoDesc = history?.getUndoDescription?.() ?? null;
+    const redoDesc = history?.getRedoDescription?.() ?? null;
 
     if (undoBtn) {
       undoBtn.disabled = !canUndo;
+      undoBtn.title =
+        canUndo && undoDesc
+          ? `Undo: ${undoDesc} (Ctrl+Z)`
+          : "Undo (Ctrl+Z)";
     }
     if (redoBtn) {
       redoBtn.disabled = !canRedo;
+      redoBtn.title =
+        canRedo && redoDesc
+          ? `Redo: ${redoDesc} (Ctrl+Y)`
+          : "Redo (Ctrl+Y)";
     }
   }
 
@@ -5725,8 +5970,9 @@ export class GeoEditor implements IControl {
     const undoBtn = document.createElement("button");
     undoBtn.className = `${CSS_PREFIX}-tool-button`;
     undoBtn.dataset.history = "undo";
+    undoBtn.setAttribute("aria-label", "Undo (Ctrl+Z)");
     undoBtn.title = "Undo (Ctrl+Z)";
-    undoBtn.disabled = true;
+    undoBtn.disabled = !this.canUndo();
     undoBtn.innerHTML =
       '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M12.5 8c-2.65 0-5.05 1.04-6.93 2.75L2.5 7.69v7.81h7.81l-3.12-3.12c1.36-1.2 3.13-1.88 5.04-1.88 3.31 0 6.13 2.04 7.31 4.94l2.33-.91C20.32 10.93 16.73 8 12.5 8z" fill="currentColor"/></svg>';
     undoBtn.addEventListener("click", () => this.undo());
@@ -5736,8 +5982,9 @@ export class GeoEditor implements IControl {
     const redoBtn = document.createElement("button");
     redoBtn.className = `${CSS_PREFIX}-tool-button`;
     redoBtn.dataset.history = "redo";
+    redoBtn.setAttribute("aria-label", "Redo (Ctrl+Y)");
     redoBtn.title = "Redo (Ctrl+Y)";
-    redoBtn.disabled = true;
+    redoBtn.disabled = !this.canRedo();
     redoBtn.innerHTML =
       '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M18.43 10.75C16.55 9.04 14.15 8 11.5 8c-4.23 0-7.82 2.93-9.37 6.53l2.33.91c1.18-2.9 4-4.94 7.31-4.94 1.91 0 3.68.68 5.04 1.88l-3.12 3.12h7.81V7.69l-3.07 3.06z" fill="currentColor"/></svg>';
     redoBtn.addEventListener("click", () => this.redo());
