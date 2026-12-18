@@ -21,6 +21,9 @@ import type {
   GeoEditorState,
   DrawMode,
   EditMode,
+  ToolMode,
+  ToolHelpInfo,
+  ToolShortcutMap,
   GeomanInstance,
   GeomanFeatureData,
   SplitResult,
@@ -42,6 +45,13 @@ import type {
 } from "./types";
 import { observeSnapping } from "./snapEvents";
 import { enhanceLineAndPolygonDrawing } from "./drawClosingAndSnapping";
+import {
+  TOOL_HELP_CATALOG,
+  ToolShortcutManager,
+  formatShortcutLabel,
+  formatToolHoverTitle,
+  shortcutFromKeyboardEvent,
+} from "./toolHelpAndShortcuts";
 import { HistoryManager } from "./HistoryManager";
 import { resolveImportedCount, type GeomanImportResult } from "./importResult";
 import {
@@ -208,6 +218,10 @@ export class GeoEditor implements IControl {
   // Attribute editing panel
   private attributePanel: HTMLDivElement | null = null;
   private attributePanelVisible: boolean = false;
+  // Tool help & shortcuts manager + panel
+  private shortcutManager: ToolShortcutManager;
+  private helpPanel: HTMLDivElement | null = null;
+  private recordingShortcutFor: ToolMode | null = null;
   private currentEditingFeature: Feature | null = null;
   private currentEditingGeomanData: GeomanFeatureData | null = null;
   private isNewFeature: boolean = false;
@@ -238,6 +252,12 @@ export class GeoEditor implements IControl {
     // Initialize snapping from options
     this.snappingEnabled = this.options.snappingEnabled;
     this.topologyEnabled = this.options.topologyEnabled;
+
+    // Initialize customizable tool shortcuts
+    this.shortcutManager = new ToolShortcutManager(
+      this.options.toolShortcuts,
+      this.options.shortcutStorageKey ?? null,
+    );
 
     // Initialize feature handlers
     this.copyFeature = new CopyFeature();
@@ -343,6 +363,7 @@ export class GeoEditor implements IControl {
     // Cleanup popup and attribute panel
     this.hideFeaturePropertiesPopup();
     this.closeRotatePopup();
+    this.closeHelpPanel();
     this.hideAttributePanel();
     this.removeAttributePanel();
 
@@ -4255,6 +4276,7 @@ export class GeoEditor implements IControl {
     }
 
     if (this.state.collapsed) {
+      this.closeHelpPanel();
       if (this.state.selectedFeatures.length > 0) {
         this.clearSelection();
       }
@@ -4420,6 +4442,21 @@ export class GeoEditor implements IControl {
     });
 
     buttons.appendChild(resetBtn);
+
+    if (this.options.showHelpButton) {
+      const helpBtn = document.createElement("button");
+      helpBtn.className = `${CSS_PREFIX}-tool-button`;
+      helpBtn.dataset.helper = "help";
+      helpBtn.setAttribute("aria-label", "Tool help and shortcuts");
+      helpBtn.title = "Tool help and keyboard shortcuts";
+      helpBtn.innerHTML =
+        '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M11 18h2v-2h-2v2zm1-16C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm0-14c-2.21 0-4 1.79-4 4h2c0-1.1.9-2 2-2s2 .9 2 2c0 2-3 1.75-3 5h2c0-2.25 3-2.5 3-5 0-2.21-1.79-4-4-4z" fill="currentColor"/></svg>';
+      helpBtn.addEventListener("click", () => {
+        this.toggleHelpPanel();
+      });
+      buttons.appendChild(helpBtn);
+    }
+
     group.appendChild(buttons);
     return group;
   }
@@ -4889,7 +4926,12 @@ export class GeoEditor implements IControl {
     button.className = `${CSS_PREFIX}-tool-button`;
     button.dataset.mode = mode;
     button.dataset.type = type;
-    button.title = this.getModeLabel(mode);
+    const info = this.getToolHelp(mode);
+    const shortcut = this.options.enableToolShortcuts
+      ? this.shortcutManager.get(mode)
+      : undefined;
+    button.setAttribute("aria-label", info.label);
+    button.title = formatToolHoverTitle(info, shortcut);
     button.innerHTML = this.getModeIcon(mode);
 
     button.addEventListener("click", () => {
@@ -4901,6 +4943,239 @@ export class GeoEditor implements IControl {
     });
 
     return button;
+  }
+
+  /**
+   * Return concise help metadata (label, inputs/completion gesture, default shortcut)
+   * for a draw or edit tool.
+   */
+  getToolHelp(mode: ToolMode): ToolHelpInfo {
+    const entry = TOOL_HELP_CATALOG[mode];
+    if (entry) return { ...entry };
+    return {
+      mode,
+      label: this.getModeLabel(mode),
+      help: this.getModeLabel(mode),
+    };
+  }
+
+  /**
+   * Return help metadata for all enabled draw and edit tools.
+   */
+  getAllToolHelp(): ToolHelpInfo[] {
+    const modes: ToolMode[] = [
+      ...this.options.drawModes,
+      ...this.options.editModes,
+    ];
+    return modes.map((mode) => this.getToolHelp(mode));
+  }
+
+  /**
+   * Return the current keyboard shortcut assignments keyed by tool mode.
+   */
+  getToolShortcuts(): Partial<Record<ToolMode, string>> {
+    return this.shortcutManager.getAll();
+  }
+
+  /**
+   * Assign or clear (`null`) a keyboard shortcut for a draw or edit tool.
+   */
+  setToolShortcut(mode: ToolMode, shortcut: string | null): void {
+    this.shortcutManager.set(mode, shortcut);
+    this.refreshToolButtonTooltips();
+    this.renderHelpPanelContent();
+    this.notifyShortcutsChanged();
+  }
+
+  /**
+   * Batch-update keyboard shortcut assignments for multiple tools.
+   */
+  setToolShortcuts(shortcuts: ToolShortcutMap): void {
+    this.shortcutManager.applyMap(shortcuts);
+    this.refreshToolButtonTooltips();
+    this.renderHelpPanelContent();
+    this.notifyShortcutsChanged();
+  }
+
+  /**
+   * Restore all tool keyboard shortcuts to their default bindings.
+   */
+  resetToolShortcuts(): void {
+    this.shortcutManager.reset();
+    this.refreshToolButtonTooltips();
+    this.renderHelpPanelContent();
+    this.notifyShortcutsChanged();
+  }
+
+  private notifyShortcutsChanged(): void {
+    const shortcuts = this.shortcutManager.getAll();
+    this.options.onShortcutsChange?.(shortcuts);
+    if (this.map) {
+      this.emitEvent("gm:shortcutschange", { shortcuts });
+    }
+  }
+
+  private refreshToolButtonTooltips(): void {
+    if (!this.container) return;
+    const buttons = this.container.querySelectorAll<HTMLButtonElement>(
+      `.${CSS_PREFIX}-tool-button[data-mode]`,
+    );
+    buttons.forEach((button) => {
+      const mode = button.dataset.mode as ToolMode | undefined;
+      if (!mode) return;
+      const info = this.getToolHelp(mode);
+      const shortcut = this.options.enableToolShortcuts
+        ? this.shortcutManager.get(mode)
+        : undefined;
+      button.setAttribute("aria-label", info.label);
+      button.title = formatToolHoverTitle(info, shortcut);
+    });
+  }
+
+  /**
+   * Open the interactive Tool Help & Keyboard Shortcuts panel.
+   */
+  openHelpPanel(): void {
+    if (this.helpPanel) {
+      this.renderHelpPanelContent();
+      return;
+    }
+    const parent = this.map?.getContainer?.() ?? document.body;
+    const panel = document.createElement("div");
+    panel.className = `${CSS_PREFIX}-help-panel`;
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-label", "Drawing tools help and shortcuts");
+    this.helpPanel = panel;
+    this.renderHelpPanelContent();
+    parent.appendChild(panel);
+    this.container
+      ?.querySelector<HTMLElement>('[data-helper="help"]')
+      ?.classList.add(`${CSS_PREFIX}-tool-button--active`);
+  }
+
+  /**
+   * Close the Tool Help & Keyboard Shortcuts panel.
+   */
+  closeHelpPanel(): void {
+    this.recordingShortcutFor = null;
+    if (this.helpPanel) {
+      this.helpPanel.remove();
+      this.helpPanel = null;
+    }
+    this.container
+      ?.querySelector<HTMLElement>('[data-helper="help"]')
+      ?.classList.remove(`${CSS_PREFIX}-tool-button--active`);
+  }
+
+  /**
+   * Toggle visibility of the Tool Help & Keyboard Shortcuts panel.
+   */
+  toggleHelpPanel(): void {
+    if (this.helpPanel) {
+      this.closeHelpPanel();
+    } else {
+      this.openHelpPanel();
+    }
+  }
+
+  private renderHelpPanelContent(): void {
+    if (!this.helpPanel) return;
+    this.helpPanel.innerHTML = "";
+
+    const header = document.createElement("div");
+    header.className = `${CSS_PREFIX}-help-header`;
+
+    const title = document.createElement("h3");
+    title.className = `${CSS_PREFIX}-help-title`;
+    title.textContent = "Tool Help & Shortcuts";
+    header.appendChild(title);
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = `${CSS_PREFIX}-attribute-panel-close`;
+    closeBtn.setAttribute("aria-label", "Close help");
+    closeBtn.textContent = "✕";
+    closeBtn.addEventListener("click", () => this.closeHelpPanel());
+    header.appendChild(closeBtn);
+    this.helpPanel.appendChild(header);
+
+    const body = document.createElement("div");
+    body.className = `${CSS_PREFIX}-help-body`;
+
+    const renderSection = (sectionLabel: string, modes: ToolMode[]) => {
+      if (modes.length === 0) return;
+      const heading = document.createElement("div");
+      heading.className = `${CSS_PREFIX}-help-section-title`;
+      heading.textContent = sectionLabel;
+      body.appendChild(heading);
+
+      for (const mode of modes) {
+        const info = this.getToolHelp(mode);
+        const row = document.createElement("div");
+        row.className = `${CSS_PREFIX}-help-row`;
+        row.dataset.helpMode = mode;
+
+        const textWrap = document.createElement("div");
+        textWrap.className = `${CSS_PREFIX}-help-info`;
+
+        const nameEl = document.createElement("div");
+        nameEl.className = `${CSS_PREFIX}-help-name`;
+        nameEl.textContent = info.label;
+        textWrap.appendChild(nameEl);
+
+        const descEl = document.createElement("div");
+        descEl.className = `${CSS_PREFIX}-help-desc`;
+        descEl.textContent = info.help;
+        textWrap.appendChild(descEl);
+
+        row.appendChild(textWrap);
+
+        const keyBtn = document.createElement("button");
+        keyBtn.type = "button";
+        keyBtn.className = `${CSS_PREFIX}-shortcut-btn`;
+        keyBtn.dataset.shortcutMode = mode;
+        const assigned = this.shortcutManager.get(mode);
+        if (this.recordingShortcutFor === mode) {
+          keyBtn.classList.add(`${CSS_PREFIX}-shortcut-btn--recording`);
+          keyBtn.textContent = "Press key...";
+        } else if (assigned) {
+          keyBtn.textContent = formatShortcutLabel(assigned);
+          keyBtn.title = "Click to change shortcut (Backspace clears)";
+        } else {
+          keyBtn.classList.add(`${CSS_PREFIX}-shortcut-btn--empty`);
+          keyBtn.textContent = "None";
+          keyBtn.title = "Click to assign shortcut";
+        }
+        keyBtn.addEventListener("click", () => {
+          this.recordingShortcutFor =
+            this.recordingShortcutFor === mode ? null : mode;
+          this.renderHelpPanelContent();
+        });
+        row.appendChild(keyBtn);
+
+        body.appendChild(row);
+      }
+    };
+
+    renderSection("Draw Tools", this.options.drawModes);
+    renderSection("Edit Tools", this.options.editModes);
+    this.helpPanel.appendChild(body);
+
+    const footer = document.createElement("div");
+    footer.className = `${CSS_PREFIX}-help-footer`;
+
+    const hint = document.createElement("span");
+    hint.textContent = "Click a shortcut key to rebind; Backspace clears.";
+    footer.appendChild(hint);
+
+    const resetBtn = document.createElement("button");
+    resetBtn.type = "button";
+    resetBtn.className = `${CSS_PREFIX}-help-reset-btn`;
+    resetBtn.textContent = "Reset defaults";
+    resetBtn.addEventListener("click", () => this.resetToolShortcuts());
+    footer.appendChild(resetBtn);
+
+    this.helpPanel.appendChild(footer);
   }
 
   /**
@@ -5050,6 +5325,30 @@ export class GeoEditor implements IControl {
 
   private setupKeyboardShortcuts(): void {
     this.boundKeyHandler = (e: KeyboardEvent) => {
+      // If the help panel is currently capturing a new shortcut key, handle it first.
+      if (this.recordingShortcutFor) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.key === "Escape") {
+          this.recordingShortcutFor = null;
+          this.renderHelpPanelContent();
+          return;
+        }
+        if (e.key === "Backspace" || e.key === "Delete") {
+          const mode = this.recordingShortcutFor;
+          this.recordingShortcutFor = null;
+          this.setToolShortcut(mode, null);
+          return;
+        }
+        const captured = shortcutFromKeyboardEvent(e);
+        if (captured) {
+          const mode = this.recordingShortcutFor;
+          this.recordingShortcutFor = null;
+          this.setToolShortcut(mode, captured);
+        }
+        return;
+      }
+
       // Check whether the event target is an input, textarea, or other editable content.
       // A field inside a shadow root reaches `document` retargeted to its host,
       // so look at the first node of the composed path instead of `e.target`.
@@ -5110,11 +5409,33 @@ export class GeoEditor implements IControl {
       }
       // Escape
       if (e.key === "Escape") {
+        if (this.helpPanel) {
+          this.closeHelpPanel();
+          return;
+        }
         if (this.pendingOperation) {
           this.cancelPendingOperation();
         } else {
           this.disableAllModes();
           this.clearSelection();
+        }
+        return;
+      }
+
+      // Customizable draw/edit tool keyboard shortcuts
+      if (this.options.enableToolShortcuts && !this.state.collapsed) {
+        const matched = this.shortcutManager.matchEvent(
+          e,
+          this.options.drawModes,
+          this.options.editModes,
+        );
+        if (matched) {
+          e.preventDefault();
+          if (matched.type === "draw") {
+            this.enableDrawMode(matched.mode as DrawMode);
+          } else {
+            this.enableEditMode(matched.mode as EditMode);
+          }
         }
       }
     };
