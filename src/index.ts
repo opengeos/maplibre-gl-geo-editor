@@ -57,6 +57,12 @@ export type {
   VectorGeometryFamily,
   VectorLayerTarget,
   LayerTransferResult,
+  // Editable / annotation / sketch layer types
+  EditableLayerKind,
+  EditableLayerStyle,
+  EditableLayer,
+  LayerSaveResult,
+  LayerLockChangeEvent,
 } from "./lib/core/types";
 
 // Feature exports

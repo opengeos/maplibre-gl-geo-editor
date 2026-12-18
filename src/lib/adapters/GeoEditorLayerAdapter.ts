@@ -123,6 +123,25 @@ export class GeoEditorLayerAdapter implements CustomLayerAdapter {
     return 'Drawn Features';
   }
 
+  /**
+   * Check whether geometry editing is currently locked on this layer.
+   * Display and style controls (visibility, opacity) remain available while locked.
+   */
+  isLocked(_layerId?: string): boolean {
+    return typeof this._control.isLayerLocked === 'function'
+      ? this._control.isLayerLocked()
+      : false;
+  }
+
+  /**
+   * Lock or unlock geometry editing on this layer without disabling display controls.
+   */
+  setLocked(locked: boolean, _layerId?: string): void {
+    if (typeof this._control.setLayerLocked === 'function') {
+      this._control.setLayerLocked(locked);
+    }
+  }
+
   getSymbolType(_layerId: string): string {
     return 'fill';
   }

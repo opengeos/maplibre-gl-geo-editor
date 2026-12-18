@@ -44,7 +44,16 @@ import type {
   SnapEvent,
   VectorLayerTarget,
   LayerTransferResult,
+  EditableLayer,
+  EditableLayerStyle,
+  LayerSaveResult,
+  LayerLockChangeEvent,
 } from "./types";
+import {
+  EditableLayerManager,
+  GEOMETRY_MUTATING_EDIT_MODES,
+  type CreateEditableLayerOptions,
+} from "./editableLayers";
 import {
   isFeatureCompatibleWithLayer,
   prepareFeatureForLayer,
@@ -144,6 +153,7 @@ export class GeoEditor implements IControl {
 
   // Cross-layer vector transfer & clipboard state
   private vectorLayers = new Map<string, VectorLayerTarget>();
+  private editableLayerManager: EditableLayerManager;
   private activeLayerId: string = "default";
   private clipboardSourceLayerId: string = "default";
   private clipboardMode: "copy" | "cut" = "copy";
@@ -270,9 +280,35 @@ export class GeoEditor implements IControl {
 
     // Initialize vector layer targets for cross-layer copy/cut/paste/move
     this.activeLayerId = this.options.activeLayerId || "default";
+    this.editableLayerManager = new EditableLayerManager(
+      this.options.editableLayers,
+    );
+    if (!this.editableLayerManager.hasLayer(this.activeLayerId)) {
+      this.editableLayerManager.createLayer({
+        id: this.activeLayerId,
+        name:
+          this.activeLayerId === "default"
+            ? "Drawn Features"
+            : this.activeLayerId,
+        kind: "vector",
+      });
+    }
+    if (this.options.locked) {
+      this.editableLayerManager.setLocked(this.activeLayerId, true);
+    }
     if (this.options.vectorLayers) {
       for (const layer of this.options.vectorLayers) {
         this.vectorLayers.set(layer.id, layer);
+        if (!this.editableLayerManager.hasLayer(layer.id)) {
+          this.editableLayerManager.createLayer({
+            id: layer.id,
+            name: layer.name,
+            kind: "vector",
+            locked: layer.locked ?? false,
+          });
+        } else if (layer.locked !== undefined) {
+          this.editableLayerManager.setLocked(layer.id, layer.locked);
+        }
       }
     }
 
@@ -586,6 +622,7 @@ export class GeoEditor implements IControl {
    */
   setLayerVisibility(visible: boolean): void {
     this.layerVisible = visible;
+    this.editableLayerManager.setVisibility(this.activeLayerId, visible);
     this.setSelectionHighlightVisibility(visible);
     if (!visible) {
       if (this.state.selectedFeatures.length > 0) {
@@ -1630,6 +1667,9 @@ export class GeoEditor implements IControl {
    * Enable a draw mode
    */
   enableDrawMode(mode: DrawMode): void {
+    if (this.isLayerLocked()) {
+      return;
+    }
     // Arm the new tool only AFTER geoman's asynchronous teardown from
     // disableAllModes() has settled. Arming synchronously lets the still-in-
     // flight disable land afterwards and swallow the first interaction on the
@@ -1740,12 +1780,29 @@ export class GeoEditor implements IControl {
    */
   private enableFreehandMode(): void {
     this.freehandFeature.enable((result) => {
+      if (this.isLayerLocked()) {
+        return;
+      }
       if (result.success && result.feature && this.geoman) {
+        const activeLayer = this.editableLayerManager.getLayer(
+          this.activeLayerId,
+        );
+        const layerKind =
+          activeLayer && activeLayer.kind !== "vector"
+            ? activeLayer.kind
+            : "sketch";
+        result.feature.properties = {
+          ...(result.feature.properties ?? {}),
+          __layer_id: this.activeLayerId,
+          __layer_kind: layerKind,
+        };
         // Import the drawn feature into Geoman
         const imported = this.geoman.features.importGeoJsonFeature(
           result.feature,
         );
         if (imported) {
+          this.lastCreatedFeature = result.feature;
+          this.recordCreateOperation(result.feature);
           // Trigger feature create callback
           this.options.onFeatureCreate?.(result.feature);
           this.emitEvent("gm:create", { feature: result.feature });
@@ -1767,6 +1824,9 @@ export class GeoEditor implements IControl {
    * Enable an edit mode
    */
   enableEditMode(mode: EditMode): void {
+    if (this.isLayerLocked() && GEOMETRY_MUTATING_EDIT_MODES.has(mode)) {
+      return;
+    }
     // Start Geoman's edit tool only after the teardown from disableAllModes()
     // has settled, as enableDrawMode() does for draw tools. Geoman ends any
     // tool it still counts as active before starting a new one, but it stops
@@ -3566,6 +3626,22 @@ export class GeoEditor implements IControl {
    */
   setActiveLayer(layerId: string): void {
     this.activeLayerId = layerId || "default";
+    if (!this.editableLayerManager.hasLayer(this.activeLayerId)) {
+      const vec = this.vectorLayers.get(this.activeLayerId);
+      this.editableLayerManager.createLayer({
+        id: this.activeLayerId,
+        name: vec?.name ?? this.activeLayerId,
+        kind: "vector",
+        locked: vec?.locked ?? false,
+      });
+    }
+    if (this.isLayerLocked()) {
+      this.exitMutatingModesIfLocked();
+    }
+    if (this.container) {
+      this.updateToolbarState();
+      this.updateHistoryButtonStates(this.canUndo(), this.canRedo());
+    }
   }
 
   /**
@@ -3573,6 +3649,321 @@ export class GeoEditor implements IControl {
    */
   getActiveLayerId(): string {
     return this.activeLayerId;
+  }
+
+  // ============================================================================
+  // Editable, Saveable & Lockable Layers (Vector, Annotation, Sketch)
+  // ============================================================================
+
+  /**
+   * Create a managed editable layer (vector, annotation, or sketch) that shares
+   * the same geometry-editing, save, style, and lock workflow.
+   */
+  createEditableLayer(options: CreateEditableLayerOptions): EditableLayer {
+    const layer = this.editableLayerManager.createLayer(options);
+    if (!this.vectorLayers.has(layer.id)) {
+      this.vectorLayers.set(layer.id, {
+        id: layer.id,
+        name: layer.name,
+        geometryTypes: ["any"],
+        locked: layer.locked,
+      });
+    }
+    return layer;
+  }
+
+  /**
+   * Convenience helper to create an editable annotation layer.
+   */
+  createAnnotationLayer(
+    name: string,
+    options: Omit<CreateEditableLayerOptions, "name" | "kind"> = {},
+  ): EditableLayer {
+    return this.createEditableLayer({ ...options, name, kind: "annotation" });
+  }
+
+  /**
+   * Convenience helper to create an editable sketch layer.
+   */
+  createSketchLayer(
+    name: string,
+    options: Omit<CreateEditableLayerOptions, "name" | "kind"> = {},
+  ): EditableLayer {
+    return this.createEditableLayer({ ...options, name, kind: "sketch" });
+  }
+
+  /**
+   * List all managed editable layers (vector, annotation, and sketch).
+   */
+  getEditableLayers(): EditableLayer[] {
+    return this.editableLayerManager.getLayers();
+  }
+
+  /**
+   * Retrieve a managed editable layer by ID (defaults to the active layer).
+   */
+  getEditableLayer(layerId?: string): EditableLayer | null {
+    return this.editableLayerManager.getLayer(layerId ?? this.activeLayerId);
+  }
+
+  /**
+   * Select an editable, annotation, or sketch layer and enter geometry-editing
+   * mode when unlocked. Returns false if the layer does not exist or is locked.
+   */
+  editLayer(
+    layerId: string,
+    options: { enterEditMode?: boolean; editMode?: EditMode } = {},
+  ): boolean {
+    const layer = this.editableLayerManager.getLayer(layerId);
+    if (!layer) return false;
+    this.setActiveLayer(layerId);
+    if (this.isLayerLocked(layerId)) {
+      return false;
+    }
+    if (options.enterEditMode !== false) {
+      this.enableEditMode(options.editMode ?? "change");
+    }
+    return true;
+  }
+
+  /**
+   * Save an editable, annotation, or sketch layer's features as permanent GeoJSON,
+   * optionally promoting the layer to a permanent vector layer and/or triggering
+   * a file download.
+   */
+  saveLayer(
+    layerId?: string,
+    options: {
+      filename?: string;
+      download?: boolean;
+      promoteToVector?: boolean;
+    } = {},
+  ): LayerSaveResult | null {
+    const targetId = layerId ?? this.activeLayerId;
+    if (!this.editableLayerManager.hasLayer(targetId)) {
+      return null;
+    }
+    const allFeatures = this.getFeatures().features;
+    const result = this.editableLayerManager.saveLayer(targetId, allFeatures, {
+      filename: options.filename,
+      promoteToVector: options.promoteToVector,
+    });
+    if (!result) return null;
+
+    if (options.promoteToVector && this.geoman) {
+      for (const feature of result.featureCollection.features) {
+        const geomanData = this.findGeomanDataForFeature(feature);
+        if (geomanData) {
+          this.updateFeatureProperties(geomanData, {
+            ...(feature.properties ?? {}),
+            __layer_id: targetId,
+            __layer_kind: "vector",
+          });
+        }
+      }
+    }
+
+    if (options.download) {
+      const saveFilename =
+        options.filename ||
+        `${result.layer.name.toLowerCase().replace(/\s+/g, "-")}.geojson`;
+      const blob = new Blob(
+        [JSON.stringify(result.featureCollection, null, 2)],
+        { type: "application/geo+json" },
+      );
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = saveFilename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      result.filename = saveFilename;
+    }
+
+    this.options.onLayerSave?.(result);
+    this.emitEvent("gm:layersave", result);
+    return result;
+  }
+
+  /**
+   * Check whether a layer (defaults to the active layer) is locked against
+   * geometry modifications.
+   */
+  isLayerLocked(layerId?: string): boolean {
+    const targetId = layerId ?? this.activeLayerId;
+    if (this.editableLayerManager.isLocked(targetId)) {
+      return true;
+    }
+    return this.vectorLayers.get(targetId)?.locked === true;
+  }
+
+  /**
+   * Lock or unlock geometry editing on a layer while retaining display and style
+   * controls (visibility, opacity, paint styling, and read-only selection).
+   */
+  setLayerLocked(locked: boolean, layerId?: string): EditableLayer | null {
+    const targetId = layerId ?? this.activeLayerId;
+    if (!this.editableLayerManager.hasLayer(targetId)) {
+      const vec = this.vectorLayers.get(targetId);
+      if (!vec && targetId !== this.activeLayerId) {
+        return null;
+      }
+      this.editableLayerManager.createLayer({
+        id: targetId,
+        name: vec?.name ?? targetId,
+        kind: "vector",
+        locked,
+      });
+    }
+    const updated = this.editableLayerManager.setLocked(targetId, locked);
+    if (!updated) return null;
+
+    const vec = this.vectorLayers.get(targetId);
+    if (vec) {
+      vec.locked = locked;
+    }
+
+    if (targetId === this.activeLayerId) {
+      if (locked) {
+        this.exitMutatingModesIfLocked();
+      }
+      if (this.container) {
+        this.updateToolbarState();
+        this.updateHistoryButtonStates(this.canUndo(), this.canRedo());
+      }
+    }
+
+    const event: LayerLockChangeEvent = {
+      layerId: targetId,
+      locked,
+      layer: updated,
+    };
+    this.options.onLayerLockChange?.(event);
+    this.emitEvent("gm:layerlockchange", event);
+    return updated;
+  }
+
+  /**
+   * Toggle lock state on a layer (defaults to the active layer).
+   */
+  toggleLayerLock(layerId?: string): boolean {
+    const targetId = layerId ?? this.activeLayerId;
+    const nextLocked = !this.isLayerLocked(targetId);
+    this.setLayerLocked(nextLocked, targetId);
+    return nextLocked;
+  }
+
+  /**
+   * Update visual style of a layer. Remains available even when the layer is locked.
+   */
+  setLayerStyle(
+    style: EditableLayerStyle,
+    layerId?: string,
+  ): EditableLayer | null {
+    const targetId = layerId ?? this.activeLayerId;
+    const updated = this.editableLayerManager.setStyle(targetId, style);
+    if (!updated) return null;
+    this.applyLayerPaintStyle(style);
+    return updated;
+  }
+
+  /**
+   * Update layer opacity. Remains available even when the layer is locked.
+   */
+  setLayerOpacity(opacity: number, layerId?: string): EditableLayer | null {
+    const targetId = layerId ?? this.activeLayerId;
+    const updated = this.editableLayerManager.setOpacity(targetId, opacity);
+    if (!updated) return null;
+    this.applyLayerPaintStyle({
+      fillOpacity: updated.opacity * 0.4,
+      lineOpacity: updated.opacity,
+    });
+    return updated;
+  }
+
+  private exitMutatingModesIfLocked(): void {
+    const activeDraw = this.state.activeDrawMode;
+    const activeEdit = this.state.activeEditMode;
+    const shouldExit =
+      Boolean(activeDraw) ||
+      Boolean(this.pendingOperation) ||
+      (activeEdit !== null && GEOMETRY_MUTATING_EDIT_MODES.has(activeEdit));
+    if (shouldExit) {
+      void this.disableAllModes();
+    }
+  }
+
+  private applyLayerPaintStyle(style: EditableLayerStyle): void {
+    if (!this.map || typeof this.map.getStyle !== "function") return;
+    try {
+      const mapStyle = this.map.getStyle();
+      const layers = mapStyle?.layers;
+      if (!Array.isArray(layers)) return;
+      for (const layer of layers) {
+        const source = (layer as { source?: unknown }).source;
+        if (
+          typeof source !== "string" ||
+          (!source.startsWith("geoman") && !source.startsWith("gm_")) ||
+          source.includes("temporary") ||
+          source.includes("tmp")
+        ) {
+          continue;
+        }
+        try {
+          if (layer.type === "fill") {
+            if (style.fillColor !== undefined) {
+              this.map.setPaintProperty(layer.id, "fill-color", style.fillColor);
+            }
+            if (style.fillOpacity !== undefined) {
+              this.map.setPaintProperty(
+                layer.id,
+                "fill-opacity",
+                style.fillOpacity,
+              );
+            }
+          } else if (layer.type === "line") {
+            if (style.lineColor !== undefined) {
+              this.map.setPaintProperty(layer.id, "line-color", style.lineColor);
+            }
+            if (style.lineWidth !== undefined) {
+              this.map.setPaintProperty(layer.id, "line-width", style.lineWidth);
+            }
+            if (style.lineOpacity !== undefined) {
+              this.map.setPaintProperty(
+                layer.id,
+                "line-opacity",
+                style.lineOpacity,
+              );
+            }
+          } else if (layer.type === "circle") {
+            if (style.pointColor !== undefined) {
+              this.map.setPaintProperty(
+                layer.id,
+                "circle-color",
+                style.pointColor,
+              );
+            }
+            if (style.pointRadius !== undefined) {
+              this.map.setPaintProperty(
+                layer.id,
+                "circle-radius",
+                style.pointRadius,
+              );
+            }
+          } else if (layer.type === "symbol") {
+            if (style.textColor !== undefined) {
+              this.map.setPaintProperty(layer.id, "text-color", style.textColor);
+            }
+          }
+        } catch {
+          // Ignore unsupported paint properties on individual layers
+        }
+      }
+    } catch {
+      // Ignore if map style is not ready yet
+    }
   }
 
   private getSourceLayerIdForFeature(feature: Feature): string {
@@ -3619,8 +4010,10 @@ export class GeoEditor implements IControl {
 
     const sourceLayerId = this.getSourceLayerIdForFeature(selected[0]);
     const sourceLayer = this.vectorLayers.get(sourceLayerId);
-    if (sourceLayer?.locked) {
-      console.warn(`Cannot cut features from locked layer "${sourceLayer.name}"`);
+    if (this.isLayerLocked(sourceLayerId)) {
+      console.warn(
+        `Cannot cut features from locked layer "${sourceLayer?.name ?? sourceLayerId}"`,
+      );
       return [];
     }
 
@@ -3656,6 +4049,23 @@ export class GeoEditor implements IControl {
     }
 
     const targetLayer = this.vectorLayers.get(targetLayerId);
+    if (this.isLayerLocked(targetLayerId)) {
+      const failResult: LayerTransferResult = {
+        success: false,
+        operation: "paste",
+        sourceLayerId: this.clipboardSourceLayerId,
+        targetLayerId,
+        transferred: [],
+        skipped: this.state.clipboard.map((feature) => ({
+          feature,
+          reason: `Target layer "${targetLayer?.name ?? targetLayerId}" is locked`,
+        })),
+        error: `Target layer "${targetLayer?.name ?? targetLayerId}" is locked`,
+      };
+      this.options.onLayerTransfer?.(failResult);
+      this.emitEvent("gm:layertransfer", failResult);
+      return failResult;
+    }
     const sameLayer =
       targetLayerId === this.clipboardSourceLayerId &&
       this.clipboardMode === "copy";
@@ -3820,6 +4230,23 @@ export class GeoEditor implements IControl {
     }
 
     const targetLayer = this.vectorLayers.get(targetLayerId);
+    if (this.isLayerLocked(targetLayerId)) {
+      const failResult: LayerTransferResult = {
+        success: false,
+        operation: "paste",
+        sourceLayerId: this.clipboardSourceLayerId,
+        targetLayerId,
+        transferred: [],
+        skipped: this.state.clipboard.map((feature) => ({
+          feature,
+          reason: `Target layer "${targetLayer?.name ?? targetLayerId}" is locked`,
+        })),
+        error: `Target layer "${targetLayer?.name ?? targetLayerId}" is locked`,
+      };
+      this.options.onLayerTransfer?.(failResult);
+      this.emitEvent("gm:layertransfer", failResult);
+      return failResult;
+    }
     if (!targetLayer) {
       const failResult: LayerTransferResult = {
         success: false,
@@ -4183,7 +4610,13 @@ export class GeoEditor implements IControl {
    * Delete selected features
    */
   deleteSelectedFeatures(): void {
-    const selected = this.state.selectedFeatures;
+    if (this.isLayerLocked()) {
+      return;
+    }
+    const selected = this.state.selectedFeatures.filter((entry) => {
+      const layerId = this.getSourceLayerIdForFeature(entry.feature);
+      return !this.isLayerLocked(layerId);
+    });
     if (selected.length === 0) {
       return;
     }
@@ -4807,7 +5240,8 @@ export class GeoEditor implements IControl {
     // Helper tools group
     if (
       this.options.helperModes.includes("snapping") ||
-      this.options.helperModes.includes("topology")
+      this.options.helperModes.includes("topology") ||
+      this.options.showLockButton
     ) {
       const helperGroup = this.createHelperToolsGroup();
       toolsWrapper.appendChild(helperGroup);
@@ -4830,6 +5264,7 @@ export class GeoEditor implements IControl {
     }
 
     this.container.appendChild(this.toolbar);
+    this.updateToolbarState();
   }
 
   /**
@@ -5028,8 +5463,38 @@ export class GeoEditor implements IControl {
       buttons.appendChild(topologyBtn);
     }
 
+    if (this.options.showLockButton) {
+      const lockBtn = document.createElement("button");
+      lockBtn.className = `${CSS_PREFIX}-tool-button`;
+      lockBtn.dataset.helper = "lock";
+      this.applyLockButtonDomState(lockBtn, this.isLayerLocked());
+      lockBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.toggleLayerLock();
+      });
+      buttons.appendChild(lockBtn);
+    }
+
     group.appendChild(buttons);
     return group;
+  }
+
+  private applyLockButtonDomState(
+    lockBtn: HTMLButtonElement,
+    locked: boolean,
+  ): void {
+    lockBtn.setAttribute("aria-pressed", locked ? "true" : "false");
+    lockBtn.setAttribute(
+      "aria-label",
+      locked ? "Unlock layer geometry" : "Lock layer geometry",
+    );
+    lockBtn.title = locked
+      ? "Unlock layer (re-enable geometry editing)"
+      : "Lock layer (disable geometry changes while keeping display controls)";
+    lockBtn.classList.toggle(`${CSS_PREFIX}-tool-button--active`, locked);
+    lockBtn.innerHTML = locked
+      ? '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z" fill="currentColor"/></svg>'
+      : '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6h2c0-1.66 1.34-3 3-3s3 1.34 3 3v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm0 12H6V10h12v10zm-6-3c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2z" fill="currentColor"/></svg>';
   }
 
   private createResetToolsGroup(): HTMLElement {
@@ -5364,6 +5829,13 @@ export class GeoEditor implements IControl {
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
+
+    // Mark the active layer as saved as well
+    this.editableLayerManager.saveLayer(
+      this.activeLayerId,
+      featureCollection.features,
+      { filename: saveFilename },
+    );
 
     const result: GeoJsonSaveResult = {
       featureCollection,
@@ -5798,6 +6270,8 @@ export class GeoEditor implements IControl {
    * Update toolbar button states
    */
   private updateToolbarState(): void {
+    if (!this.container) return;
+    const locked = this.isLayerLocked();
     const buttons = this.container.querySelectorAll(
       `.${CSS_PREFIX}-tool-button`,
     );
@@ -5807,13 +6281,20 @@ export class GeoEditor implements IControl {
       const type = button.dataset.type;
       const helper = button.dataset.helper;
 
-      // Skip helper buttons (snapping) - they manage their own state
-      if (helper) return;
+      // Update lock button state directly; skip other helper buttons
+      if (helper) {
+        if (helper === "lock") {
+          this.applyLockButtonDomState(button, locked);
+        }
+        return;
+      }
 
       let isActive = false;
+      let isDisabledByLock = false;
 
       if (type === "draw") {
         isActive = mode === this.state.activeDrawMode;
+        isDisabledByLock = locked;
       } else if (type === "edit") {
         // Special handling for select mode
         if (mode === "select") {
@@ -5827,6 +6308,17 @@ export class GeoEditor implements IControl {
         } else {
           isActive = mode === this.state.activeEditMode;
         }
+        if (mode && GEOMETRY_MUTATING_EDIT_MODES.has(mode)) {
+          isDisabledByLock = locked;
+        }
+      }
+
+      if (type === "draw" || type === "edit") {
+        button.disabled = isDisabledByLock;
+        button.classList.toggle(
+          `${CSS_PREFIX}-tool-button--locked`,
+          isDisabledByLock,
+        );
       }
 
       button.classList.toggle(`${CSS_PREFIX}-tool-button--active`, isActive);
@@ -6241,6 +6733,44 @@ export class GeoEditor implements IControl {
             this.updateFeatureProperties(geomanData, eventFeature.properties);
           }
         }
+        const activeLayer = this.editableLayerManager.getLayer(
+          this.activeLayerId,
+        );
+        const existingLayerId = (
+          eventFeature.properties as { __layer_id?: unknown } | undefined
+        )?.__layer_id;
+        const existingLayerKind = (
+          eventFeature.properties as { __layer_kind?: unknown } | undefined
+        )?.__layer_kind;
+        const derivedKind =
+          typeof existingLayerKind === "string" && existingLayerKind.length > 0
+            ? existingLayerKind
+            : activeLayer && activeLayer.kind !== "vector"
+              ? activeLayer.kind
+              : this.state.activeDrawMode === "text_marker"
+                ? "annotation"
+                : "vector";
+        const shouldTagLayer =
+          this.activeLayerId !== "default" ||
+          derivedKind !== "vector" ||
+          (typeof existingLayerId === "string" && existingLayerId.length > 0);
+        if (shouldTagLayer) {
+          eventFeature.properties = {
+            ...(eventFeature.properties ?? {}),
+            __layer_id:
+              typeof existingLayerId === "string" && existingLayerId.length > 0
+                ? existingLayerId
+                : this.activeLayerId,
+            __layer_kind: derivedKind,
+          };
+          const createdGeomanData = this.findGeomanDataForFeature(eventFeature);
+          if (createdGeomanData) {
+            this.updateFeatureProperties(
+              createdGeomanData,
+              eventFeature.properties,
+            );
+          }
+        }
         const createdFeature = this.applyTopologyToCreatedFeature(eventFeature);
         if (!createdFeature) return;
         this.lastCreatedFeature = createdFeature;
@@ -6343,6 +6873,7 @@ export class GeoEditor implements IControl {
   private emitEvent(type: string, detail: unknown): void {
     const event = new CustomEvent(type, { detail });
     this.map.getContainer().dispatchEvent(event);
+    this._emitControlEvent(type, detail);
   }
 
   /** Latest snap preview, copied for the caller. Not a committed topology edit. */
@@ -6580,6 +7111,9 @@ export class GeoEditor implements IControl {
    * @returns true if undo was successful, false if nothing to undo or async imports are in flight
    */
   undo(): boolean {
+    if (this.isLayerLocked()) {
+      return false;
+    }
     const history = this.getActiveHistory();
     if (!history || this.pendingHistoryImports > 0 || this.isExecutingHistory()) {
       return false;
@@ -6614,6 +7148,9 @@ export class GeoEditor implements IControl {
    * @returns true if redo was successful, false if nothing to redo or async imports are in flight
    */
   redo(): boolean {
+    if (this.isLayerLocked()) {
+      return false;
+    }
     const history = this.getActiveHistory();
     if (!history || this.pendingHistoryImports > 0 || this.isExecutingHistory()) {
       return false;
@@ -6647,6 +7184,7 @@ export class GeoEditor implements IControl {
    * Check if undo is available.
    */
   canUndo(): boolean {
+    if (this.isLayerLocked()) return false;
     if (this.pendingHistoryImports > 0) return false;
     return this.getActiveHistory()?.canUndo() ?? false;
   }
@@ -6655,6 +7193,7 @@ export class GeoEditor implements IControl {
    * Check if redo is available.
    */
   canRedo(): boolean {
+    if (this.isLayerLocked()) return false;
     if (this.pendingHistoryImports > 0) return false;
     return this.getActiveHistory()?.canRedo() ?? false;
   }
