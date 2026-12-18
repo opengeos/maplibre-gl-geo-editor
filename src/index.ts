@@ -67,6 +67,12 @@ export type {
   SnapTargetType,
   SnapTargetConfig,
   SnapMatch,
+  // Exact dimensions types
+  DistanceUnit,
+  ExactDimensionTool,
+  ExactDimensionValues,
+  ExactDimensionValidationResult,
+  ExactDimensionApplyResult,
 } from "./lib/core/types";
 
 // Feature exports
