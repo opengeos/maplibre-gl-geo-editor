@@ -129,6 +129,16 @@ export interface GeoEditorOptions {
   selectionTolerance?: number;
   /** Enable snapping by default */
   snappingEnabled?: boolean;
+  /** User-selectable snap targets (vertices, edges, midpoints, intersections, centers) */
+  snapTargets?: Partial<SnapTargetConfig>;
+  /** Snap pixel tolerance (default: 15) */
+  snapTolerance?: number;
+  /** Show live visual snap indicator and target label before clicking (default: true) */
+  showSnapFeedback?: boolean;
+  /** Show snap-target settings button in toolbar (default: true) */
+  showSnapSettings?: boolean;
+  /** Callback fired when snap targets or tolerance change */
+  onSnapTargetsChange?: (targets: SnapTargetConfig, tolerance: number) => void;
   /** Expose Geoman's selected snap target (opt-in, tested with Geoman Free 0.9.1 and 0.10.10). */
   snapEventsEnabled?: boolean;
   /** Called for each resolved snap preview; this does not mean a vertex was committed. */
@@ -254,6 +264,8 @@ export type GeoEditorOptionsRequired = Required<
     | "editableLayers"
     | "onLayerLockChange"
     | "onLayerSave"
+    | "snapTargets"
+    | "onSnapTargetsChange"
   >
 > & {
   attributeSchema: AttributeSchema | undefined;
@@ -269,6 +281,10 @@ export type GeoEditorOptionsRequired = Required<
   editableLayers: EditableLayer[] | undefined;
   onLayerLockChange: ((event: LayerLockChangeEvent) => void) | undefined;
   onLayerSave: ((result: LayerSaveResult) => void) | undefined;
+  snapTargets: Partial<SnapTargetConfig> | undefined;
+  onSnapTargetsChange:
+    | ((targets: SnapTargetConfig, tolerance: number) => void)
+    | undefined;
 };
 
 // ============================================================================
@@ -520,6 +536,8 @@ export interface GeoEditorEventMap {
   "gm:shortcutschange": { shortcuts: Partial<Record<ToolMode, string>> };
   "gm:layerlockchange": LayerLockChangeEvent;
   "gm:layersave": LayerSaveResult;
+  "gm:snaptargetschange": { targets: SnapTargetConfig; tolerance: number };
+  "gm:snapfeedback": SnapMatch | null;
 }
 
 export type GeoEditorEventType = keyof GeoEditorEventMap;
@@ -828,4 +846,32 @@ export interface LayerLockChangeEvent {
   layerId: string;
   locked: boolean;
   layer: EditableLayer;
+}
+
+// ============================================================================
+// Selectable Snap Targets & Visual Feedback Types
+// ============================================================================
+
+export type SnapTargetType =
+  | "vertex"
+  | "edge"
+  | "midpoint"
+  | "intersection"
+  | "center";
+
+export interface SnapTargetConfig {
+  vertex: boolean;
+  edge: boolean;
+  midpoint: boolean;
+  intersection: boolean;
+  center: boolean;
+}
+
+export interface SnapMatch {
+  coordinate: [number, number];
+  pointerCoordinate: [number, number];
+  targetType: SnapTargetType;
+  distancePx: number;
+  featureId?: string | number;
+  label: string;
 }
