@@ -127,9 +127,10 @@ describe.each([
     editor.selectFeatures([a.geoJson, b.geoJson, c.geoJson], [a, b, c]);
     editor.enableEditMode("union");
 
+    const flushMicrotasks = () => new Promise<void>((r) => setTimeout(r, 0));
+
     // Flush async import microtasks.
-    await Promise.resolve();
-    await Promise.resolve();
+    await flushMicrotasks();
 
     expect(fake.store.size).toBe(1);
     const [merged] = [...fake.store.values()];
@@ -143,8 +144,7 @@ describe.each([
 
     // Undo restores all three originals and removes the merged feature.
     expect(editor.undo()).toBe(true);
-    await Promise.resolve();
-    await Promise.resolve();
+    await flushMicrotasks();
 
     expect(fake.store.size).toBe(3);
     const restoredNames = [...fake.store.values()]
@@ -156,8 +156,7 @@ describe.each([
 
     // Redo removes all three originals and restores the merged feature.
     expect(editor.redo()).toBe(true);
-    await Promise.resolve();
-    await Promise.resolve();
+    await flushMicrotasks();
 
     expect(fake.store.size).toBe(1);
     expect([...fake.store.values()][0].geoJson.geometry.type).toBe("Polygon");
@@ -192,5 +191,103 @@ describe.each([
     expect(unionEvent).toBeDefined();
     expect((unionEvent?.detail as { success: boolean; error?: string }).success).toBe(false);
     expect((unionEvent?.detail as { error?: string }).error).toMatch(/Polygon or MultiPolygon/i);
+  });
+});
+
+describe("GeoEditor composite import integrity and async history safety", () => {
+  it("preserves originals and records no history if replacement import returns null", async () => {
+    const { editor, fake, events } = makeEditor({ asyncImport: true });
+    const a = fake.add(square(0, 0, 2, "A"), "a");
+    const b = fake.add(square(1, 0, 2, "B"), "b");
+    const c = fake.add(square(2, 0, 2, "C"), "c");
+
+    // Force importGeoJsonFeature to resolve to null (e.g. missing source or duplicate ID).
+    fake.geoman.features.importGeoJsonFeature = () => Promise.resolve(null as unknown as FakeFeatureData);
+
+    editor.selectFeatures([a.geoJson, b.geoJson, c.geoJson], [a, b, c]);
+    editor.enableEditMode("union");
+
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(fake.store.size).toBe(3);
+    expect(editor.canUndo()).toBe(false);
+    const unionEvent = events.find((e) => e.type === "gm:union");
+    expect((unionEvent?.detail as { success: boolean }).success).toBe(false);
+  });
+
+  it("blocks undo/redo while an async import is in flight and resumes once settled", async () => {
+    const { editor, fake } = makeEditor({ asyncImport: true });
+    const a = fake.add(square(0, 0, 2, "A"), "a");
+    const b = fake.add(square(1, 0, 2, "B"), "b");
+
+    let resolveImport!: (fd: FakeFeatureData) => void;
+    const origImport = fake.geoman.features.importGeoJsonFeature;
+    fake.geoman.features.importGeoJsonFeature = (feature: Feature) =>
+      new Promise<FakeFeatureData>((resolve) => {
+        resolveImport = () => {
+          const fd = fake.add(feature);
+          resolve(fd);
+        };
+      });
+
+    editor.selectFeatures([a.geoJson, b.geoJson], [a, b]);
+    editor.enableEditMode("union");
+
+    // While import is pending, originals are still intact and undo cannot overtake it.
+    expect(editor.undo()).toBe(false);
+    expect(fake.store.size).toBe(2);
+
+    // Settle the import and restore normal async import.
+    fake.geoman.features.importGeoJsonFeature = origImport;
+    resolveImport(null as unknown as FakeFeatureData);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(fake.store.size).toBe(1);
+    expect(editor.canUndo()).toBe(true);
+    expect(editor.undo()).toBe(true);
+  });
+
+  it("isolates pending import counters across Geoman instance replacements", async () => {
+    const { editor, fake: fakeA } = makeEditor({ asyncImport: true });
+    const a = fakeA.add(square(0, 0, 2, "A"), "a");
+    const b = fakeA.add(square(1, 0, 2, "B"), "b");
+
+    let resolveA!: (fd: FakeFeatureData | null) => void;
+    fakeA.geoman.features.importGeoJsonFeature = () =>
+      new Promise<FakeFeatureData | null>((resolve) => {
+        resolveA = resolve;
+      }) as Promise<FakeFeatureData>;
+
+    editor.selectFeatures([a.geoJson, b.geoJson], [a, b]);
+    editor.enableEditMode("union");
+
+    // Replace Geoman with instance B and start a pending import on B.
+    const fakeB = makeFakeGeoman({ asyncImport: true });
+    const c = fakeB.add(square(0, 0, 2, "C"), "c");
+    const d = fakeB.add(square(1, 0, 2, "D"), "d");
+    let resolveB!: (fd: FakeFeatureData | null) => void;
+    fakeB.geoman.features.importGeoJsonFeature = (feature: Feature) =>
+      new Promise<FakeFeatureData | null>((resolve) => {
+        resolveB = () => resolve(fakeB.add(feature));
+      }) as Promise<FakeFeatureData>;
+
+    editor.setGeoman(fakeB.geoman);
+    editor.selectFeatures([c.geoJson, d.geoJson], [c, d]);
+    editor.enableEditMode("union");
+
+    // Settling retired instance A must not unblock instance B's pending import.
+    resolveA(null);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(editor.canUndo()).toBe(false);
+
+    // Settling instance B commits the union cleanly.
+    resolveB(null);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fakeB.store.size).toBe(1);
+    expect(editor.canUndo()).toBe(true);
   });
 });

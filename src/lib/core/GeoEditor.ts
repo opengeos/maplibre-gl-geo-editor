@@ -186,7 +186,9 @@ export class GeoEditor implements IControl {
   private pendingEdits = new Map<string, Feature>();
   private boundEditBaselineHandler: (() => void) | null = null;
   private isPerformingCompositeOperation: boolean = false;
-  private pendingCompositeImports: number = 0;
+  private geomanGeneration: number = 0;
+  private pendingHistoryImports: number = 0;
+  private suppressedCreateSignatures = new Map<string, number>();
 
   // Attribute editing panel
   private attributePanel: HTMLDivElement | null = null;
@@ -356,7 +358,9 @@ export class GeoEditor implements IControl {
     this.snappingModeChange = null;
     this.snappingModeChangeQueued = false;
     this.endingGeomanModes = new Map();
-    this.pendingCompositeImports = 0;
+    this.geomanGeneration++;
+    this.pendingHistoryImports = 0;
+    this.suppressedCreateSignatures.clear();
     this.setupGeomanEvents();
     this.applySnappingState();
 
@@ -3157,16 +3161,39 @@ export class GeoEditor implements IControl {
    */
   private executeUnion(): void {
     const selectedEntries = this.state.selectedFeatures.map((entry) => {
-      const liveFeature = this.getGeomanFeature(entry.geomanData) ?? entry.feature;
+      // Resolve the live handle in the active Geoman store so retired handles
+      // from a replaced Geoman instance are never read or deleted.
+      const activeHandle = this.findGeomanDataForFeature(entry.feature);
+      const liveFeature =
+        this.getGeomanFeature(activeHandle) ?? entry.feature;
       const id =
-        entry.geomanData?.id ?? this.getGeomanIdFromFeature(liveFeature) ?? entry.id;
+        activeHandle?.id ??
+        this.getGeomanIdFromFeature(liveFeature) ??
+        entry.id;
       const featureWithId: Feature =
         liveFeature.id !== undefined ? liveFeature : { ...liveFeature, id };
       return {
         feature: featureWithId,
-        geomanData: entry.geomanData ?? null,
+        inActiveStore: activeHandle !== null,
       };
     });
+
+    if (
+      this.geoman &&
+      selectedEntries.length > 0 &&
+      selectedEntries.some((entry) => !entry.inActiveStore)
+    ) {
+      const error =
+        "Selected features do not belong to the active editor store";
+      console.warn(error);
+      this.emitEvent("gm:union", {
+        result: null,
+        originals: [],
+        success: false,
+        error,
+      } satisfies UnionResult);
+      return;
+    }
 
     const polygonEntries = selectedEntries.filter((entry) =>
       isPolygon(entry.feature),
@@ -3201,10 +3228,7 @@ export class GeoEditor implements IControl {
       Polygon | import("geojson").MultiPolygon
     >[];
     const result = this.unionFeature.union(polygons);
-    this.handleUnionResult(
-      result,
-      polygonEntries.map((e) => e.geomanData),
-    );
+    this.handleUnionResult(result);
   }
 
   /**
@@ -3509,132 +3533,300 @@ export class GeoEditor implements IControl {
   // Result Handlers
   // ============================================================================
 
-  private trackCompositeImport(
-    imported: GeomanFeatureData | null | Promise<GeomanFeatureData | null>,
-    createCommand?: CreateFeatureCommand,
-  ): void {
-    createCommand?.trackImported(imported);
-    this.trackInternalImport(imported);
+  private getFeatureGeometrySignature(feature: Feature): string {
+    return JSON.stringify(feature.geometry);
+  }
+
+  private addSuppressedCreateSignature(signature: string): void {
+    this.suppressedCreateSignatures.set(
+      signature,
+      (this.suppressedCreateSignatures.get(signature) ?? 0) + 1,
+    );
+  }
+
+  private releaseSuppressedCreateSignature(signature: string): void {
+    const current = this.suppressedCreateSignatures.get(signature) ?? 0;
+    if (current <= 1) {
+      this.suppressedCreateSignatures.delete(signature);
+    } else {
+      this.suppressedCreateSignatures.set(signature, current - 1);
+    }
+  }
+
+  private consumeSuppressedCreateSignature(feature: Feature): boolean {
+    const sig = this.getFeatureGeometrySignature(feature);
+    const count = this.suppressedCreateSignatures.get(sig) ?? 0;
+    if (count > 0) {
+      this.releaseSuppressedCreateSignature(sig);
+      return true;
+    }
+    return false;
+  }
+
+  private syncHistoryButtonStates(): void {
+    if (!this.historyManager) return;
+    this.updateHistoryButtonStates(this.canUndo(), this.canRedo());
   }
 
   private trackInternalImport(
     imported: GeomanFeatureData | null | Promise<GeomanFeatureData | null>,
+    feature: Feature,
+    generation: number,
   ): void {
+    const sig = this.getFeatureGeometrySignature(feature);
     if (
       imported &&
       typeof (imported as Promise<unknown>).then === "function"
     ) {
-      this.pendingCompositeImports++;
-      (imported as Promise<GeomanFeatureData | null>).then(
-        () => {
-          this.pendingCompositeImports = Math.max(
-            0,
-            this.pendingCompositeImports - 1,
-          );
-        },
-        () => {
-          this.pendingCompositeImports = Math.max(
-            0,
-            this.pendingCompositeImports - 1,
-          );
-        },
-      );
+      let consumed = false;
+      const cleanup = () => {
+        if (this.geomanGeneration !== generation) return;
+        this.pendingHistoryImports = Math.max(
+          0,
+          this.pendingHistoryImports - 1,
+        );
+        if (!consumed) {
+          consumed = true;
+          // Release any unused suppression token once synchronous event handlers run.
+          Promise.resolve().then(() => {
+            if (this.geomanGeneration === generation) {
+              this.releaseSuppressedCreateSignature(sig);
+            }
+          });
+        }
+        this.syncHistoryButtonStates();
+      };
+      this.pendingHistoryImports++;
+      this.syncHistoryButtonStates();
+      (imported as Promise<GeomanFeatureData | null>).then(cleanup, cleanup);
+    } else {
+      // Synchronous import: any gm:create event has already fired.
+      if (this.geomanGeneration === generation) {
+        this.releaseSuppressedCreateSignature(sig);
+      }
     }
+  }
+
+  private deleteImportedHandleOn(
+    geoman: GeomanInstance,
+    fd: GeomanFeatureData,
+  ): void {
+    try {
+      geoman.features.delete(fd);
+      return;
+    } catch {
+      // Fall through to fd.delete()
+    }
+    try {
+      fd.delete();
+    } catch {
+      // Ignore rollback errors
+    }
+  }
+
+  /**
+   * Stage replacement feature imports before deleting originals or recording
+   * history. If any required import fails or resolves to `null`, any already
+   * imported replacements are rolled back and `onFailure` runs while leaving
+   * originals and history untouched.
+   */
+  private stageCompositeReplacements(
+    replacements: Feature[],
+    onCommit: (importedHandles: GeomanFeatureData[]) => void,
+    onFailure: (reason: string) => void,
+  ): void {
+    const geoman = this.geoman;
+    const generation = this.geomanGeneration;
+    if (!geoman) {
+      onFailure("Geoman instance is not available");
+      return;
+    }
+
+    if (replacements.length === 0) {
+      onCommit([]);
+      return;
+    }
+
+    const rawResults: Array<
+      GeomanFeatureData | null | Promise<GeomanFeatureData | null>
+    > = [];
+    const signatures: string[] = [];
+    let hasAsync = false;
+
+    for (const feature of replacements) {
+      const sig = this.getFeatureGeometrySignature(feature);
+      signatures.push(sig);
+      this.addSuppressedCreateSignature(sig);
+      try {
+        const res = geoman.features.importGeoJsonFeature(feature);
+        if (res && typeof (res as Promise<unknown>).then === "function") {
+          hasAsync = true;
+        }
+        rawResults.push(res);
+      } catch {
+        this.releaseSuppressedCreateSignature(sig);
+        rawResults.push(null);
+      }
+    }
+
+    const rollback = (handles: Array<GeomanFeatureData | null>) => {
+      for (const fd of handles) {
+        if (fd) this.deleteImportedHandleOn(geoman, fd);
+      }
+    };
+
+    if (!hasAsync) {
+      const handles = rawResults as Array<GeomanFeatureData | null>;
+      signatures.forEach((sig) => {
+        if (this.geomanGeneration === generation) {
+          this.releaseSuppressedCreateSignature(sig);
+        }
+      });
+      if (handles.some((fd) => !fd)) {
+        rollback(handles);
+        onFailure("Failed to import replacement feature");
+        return;
+      }
+      onCommit(handles as GeomanFeatureData[]);
+      return;
+    }
+
+    this.pendingHistoryImports++;
+    this.syncHistoryButtonStates();
+
+    const settledPromises = rawResults.map((res) =>
+      res && typeof (res as Promise<unknown>).then === "function"
+        ? (res as Promise<GeomanFeatureData | null>)
+        : Promise.resolve(res as GeomanFeatureData | null),
+    );
+
+    Promise.allSettled(settledPromises).then((outcomes) => {
+      const handles = outcomes.map((o) =>
+        o.status === "fulfilled" ? o.value : null,
+      );
+      const allSucceeded =
+        outcomes.every((o) => o.status === "fulfilled" && o.value !== null) &&
+        this.geomanGeneration === generation &&
+        this.geoman === geoman;
+
+      if (this.geomanGeneration === generation) {
+        this.pendingHistoryImports = Math.max(
+          0,
+          this.pendingHistoryImports - 1,
+        );
+        Promise.resolve().then(() => {
+          if (this.geomanGeneration === generation) {
+            signatures.forEach((sig) =>
+              this.releaseSuppressedCreateSignature(sig),
+            );
+          }
+        });
+        this.syncHistoryButtonStates();
+      }
+
+      if (!allSucceeded) {
+        rollback(handles);
+        if (this.geomanGeneration === generation) {
+          onFailure("Failed to import replacement feature");
+        }
+        return;
+      }
+
+      onCommit(handles as GeomanFeatureData[]);
+    });
   }
 
   private handleSplitResult(result: SplitResult): void {
     if (!result.success) {
       console.warn("Split failed:", result.error);
+      this.emitEvent("gm:split", result);
       return;
     }
 
-    // Record composite operation before making changes
-    const createCommands = this.recordCompositeOperation(
-      [result.original],
+    this.stageCompositeReplacements(
       result.parts,
-      "Split",
-    );
+      (importedHandles) => {
+        this.isPerformingCompositeOperation = true;
+        try {
+          this.deleteGeomanFeatures([result.original]);
+          this.clearGeomanTemporaryFeatures();
+          this.clearSelection();
+          result.parts.forEach((part) => {
+            this.options.onFeatureCreate?.(part);
+            this.lastCreatedFeature = part;
+            this.logSelectedFeatureCollection("created", part);
+          });
+        } finally {
+          this.isPerformingCompositeOperation = false;
+        }
 
-    // Set flag to prevent individual operations from being recorded
-    this.isPerformingCompositeOperation = true;
-
-    try {
-      // Remove original feature using provided result data
-      this.deleteGeomanFeatures([result.original]);
-      this.clearGeomanTemporaryFeatures();
-      this.clearSelection();
-
-      // Add new parts
-      if (this.geoman) {
-        result.parts.forEach((part, index) => {
-          const imported = this.geoman?.features.importGeoJsonFeature(part) ?? null;
-          this.trackCompositeImport(imported, createCommands[index]);
-          this.options.onFeatureCreate?.(part);
-          this.lastCreatedFeature = part;
-          this.logSelectedFeatureCollection("created", part);
+        const createCommands = this.recordCompositeOperation(
+          [result.original],
+          result.parts,
+          "Split",
+        );
+        importedHandles.forEach((fd, index) => {
+          createCommands[index]?.setFeatureId(String(fd.id));
         });
-      }
-    } finally {
-      this.isPerformingCompositeOperation = false;
-    }
 
-    this.emitEvent("gm:split", result);
-    this.disableAllModes();
+        this.emitEvent("gm:split", result);
+        this.disableAllModes();
+      },
+      (reason) => {
+        console.warn("Split failed:", reason);
+        this.emitEvent("gm:split", {
+          ...result,
+          parts: [],
+          success: false,
+          error: reason,
+        } satisfies SplitResult);
+      },
+    );
   }
 
-  private handleUnionResult(
-    result: UnionResult,
-    originalGeomanData?: (GeomanFeatureData | null)[],
-  ): void {
+  private handleUnionResult(result: UnionResult): void {
     if (!result.success || !result.result) {
       console.warn("Union failed:", result.error);
       this.emitEvent("gm:union", result);
       return;
     }
 
-    // Record composite operation before making changes
-    const createCommands = this.recordCompositeOperation(
-      result.originals,
-      [result.result],
-      "Union",
-    );
-
-    // Set flag to prevent individual operations from being recorded
-    this.isPerformingCompositeOperation = true;
-
-    try {
-      // Remove original features using known Geoman handles first, falling back to lookup
-      result.originals.forEach((feature, index) => {
-        const geomanData =
-          originalGeomanData?.[index] ?? this.findGeomanDataForFeature(feature);
-        const fallbackId = this.getGeomanIdFromFeature(feature);
-        this.deleteGeomanFeatureData(geomanData, fallbackId ?? undefined);
-        if (fallbackId) {
-          this.options.onFeatureDelete?.(fallbackId);
+    const mergedFeature = result.result;
+    this.stageCompositeReplacements(
+      [mergedFeature],
+      (importedHandles) => {
+        this.isPerformingCompositeOperation = true;
+        try {
+          this.deleteGeomanFeatures(result.originals);
+          this.clearGeomanTemporaryFeatures();
+          this.clearSelection();
+          this.options.onFeatureCreate?.(mergedFeature);
+          this.lastCreatedFeature = mergedFeature;
+          this.logSelectedFeatureCollection("created", mergedFeature);
+        } finally {
+          this.isPerformingCompositeOperation = false;
         }
-        this.lastDeletedFeature = feature;
-        this.lastDeletedFeatureId = fallbackId ?? null;
-        this.logSelectedFeatureCollection("deleted", feature);
-      });
-      this.clearGeomanTemporaryFeatures();
-      this.clearSelection();
 
-      // Add merged feature
-      if (this.geoman) {
-        const imported = this.geoman.features.importGeoJsonFeature(
-          result.result,
+        const createCommands = this.recordCompositeOperation(
+          result.originals,
+          [mergedFeature],
+          "Union",
         );
-        this.trackCompositeImport(imported, createCommands[0]);
-        this.options.onFeatureCreate?.(result.result);
-        this.lastCreatedFeature = result.result;
-        this.logSelectedFeatureCollection("created", result.result);
-      }
-    } finally {
-      this.isPerformingCompositeOperation = false;
-    }
+        createCommands[0]?.setFeatureId(String(importedHandles[0].id));
 
-    this.emitEvent("gm:union", result);
-    this.disableAllModes();
+        this.emitEvent("gm:union", result);
+        this.disableAllModes();
+      },
+      (reason) => {
+        console.warn("Union failed:", reason);
+        this.emitEvent("gm:union", {
+          ...result,
+          result: null,
+          success: false,
+          error: reason,
+        } satisfies UnionResult);
+      },
+    );
   }
 
   private handleDifferenceResult(result: DifferenceResult): void {
@@ -3644,84 +3836,90 @@ export class GeoEditor implements IControl {
       return;
     }
 
-    // Record composite operation before making changes
     const deletedFeatures = [result.base, ...result.subtracted];
     const createdFeatures = result.result ? [result.result] : [];
-    const createCommands = this.recordCompositeOperation(
-      deletedFeatures,
+
+    this.stageCompositeReplacements(
       createdFeatures,
-      "Difference",
-    );
+      (importedHandles) => {
+        this.isPerformingCompositeOperation = true;
+        try {
+          this.deleteGeomanFeatures(deletedFeatures);
+          this.clearGeomanTemporaryFeatures();
+          this.clearSelection();
+          if (result.result) {
+            this.options.onFeatureCreate?.(result.result);
+            this.lastCreatedFeature = result.result;
+            this.logSelectedFeatureCollection("created", result.result);
+          }
+        } finally {
+          this.isPerformingCompositeOperation = false;
+        }
 
-    // Set flag to prevent individual operations from being recorded
-    this.isPerformingCompositeOperation = true;
-
-    try {
-      // Remove original features using provided result data
-      this.deleteGeomanFeatures([result.base, ...result.subtracted]);
-      this.clearGeomanTemporaryFeatures();
-      this.clearSelection();
-
-      // Add result if not null (complete subtraction)
-      if (result.result && this.geoman) {
-        const imported = this.geoman.features.importGeoJsonFeature(
-          result.result,
+        const createCommands = this.recordCompositeOperation(
+          deletedFeatures,
+          createdFeatures,
+          "Difference",
         );
-        this.trackCompositeImport(imported, createCommands[0]);
-        this.options.onFeatureCreate?.(result.result);
-        this.lastCreatedFeature = result.result;
-        this.logSelectedFeatureCollection("created", result.result);
-      }
-    } finally {
-      this.isPerformingCompositeOperation = false;
-    }
+        if (importedHandles[0]) {
+          createCommands[0]?.setFeatureId(String(importedHandles[0].id));
+        }
 
-    this.emitEvent("gm:difference", result);
-    this.disableAllModes();
+        this.emitEvent("gm:difference", result);
+        this.disableAllModes();
+      },
+      (reason) => {
+        console.warn("Difference failed:", reason);
+        this.emitEvent("gm:difference", {
+          ...result,
+          result: null,
+          success: false,
+          error: reason,
+        } satisfies DifferenceResult);
+      },
+    );
   }
 
   private applySimplifyResult(
     result: SimplifyResult,
     options: { clearSelection: boolean; disableModes: boolean },
   ): void {
-    // Record composite operation before making changes (simplify is delete + create)
-    const createCommands = this.recordCompositeOperation(
-      [result.original],
+    result.result.id =
+      this.getGeomanIdFromFeature(result.original) ?? result.result.id;
+
+    this.stageCompositeReplacements(
       [result.result],
-      "Simplify",
-    );
+      (importedHandles) => {
+        this.isPerformingCompositeOperation = true;
+        try {
+          this.deleteGeomanFeatures([result.original]);
+          this.clearGeomanTemporaryFeatures();
+          this.options.onFeatureEdit?.(result.result, result.original);
+          this.lastEditedFeature = result.result;
+        } finally {
+          this.isPerformingCompositeOperation = false;
+        }
 
-    // Set flag to prevent individual operations from being recorded
-    this.isPerformingCompositeOperation = true;
-
-    try {
-      // Remove original feature
-      this.deleteGeomanFeatures([result.original]);
-      this.clearGeomanTemporaryFeatures();
-
-      // Add simplified feature
-      if (this.geoman) {
-        result.result.id =
-          this.getGeomanIdFromFeature(result.original) ?? result.result.id;
-        const imported = this.geoman.features.importGeoJsonFeature(
-          result.result,
+        const createCommands = this.recordCompositeOperation(
+          [result.original],
+          [result.result],
+          "Simplify",
         );
-        this.trackCompositeImport(imported, createCommands[0]);
-        this.options.onFeatureEdit?.(result.result, result.original);
-        this.lastEditedFeature = result.result;
-      }
-    } finally {
-      this.isPerformingCompositeOperation = false;
-    }
+        createCommands[0]?.setFeatureId(String(importedHandles[0].id));
 
-    this.emitEvent("gm:simplify", result);
+        this.emitEvent("gm:simplify", result);
 
-    if (options.clearSelection) {
-      this.clearSelection();
-    }
-    if (options.disableModes) {
-      this.disableAllModes();
-    }
+        if (options.clearSelection) {
+          this.clearSelection();
+        }
+        if (options.disableModes) {
+          this.disableAllModes();
+        }
+      },
+      (reason) => {
+        console.warn("Simplify failed:", reason);
+      },
+    );
   }
 
   private handleLassoResult(result: LassoResult): void {
@@ -5068,10 +5266,10 @@ export class GeoEditor implements IControl {
 
   /**
    * Undo the last operation.
-   * @returns true if undo was successful, false if nothing to undo
+   * @returns true if undo was successful, false if nothing to undo or async imports are in flight
    */
   undo(): boolean {
-    if (!this.historyManager) {
+    if (!this.historyManager || this.pendingHistoryImports > 0) {
       return false;
     }
     const undone = this.historyManager.undo();
@@ -5081,10 +5279,10 @@ export class GeoEditor implements IControl {
 
   /**
    * Redo the last undone operation.
-   * @returns true if redo was successful, false if nothing to redo
+   * @returns true if redo was successful, false if nothing to redo or async imports are in flight
    */
   redo(): boolean {
-    if (!this.historyManager) {
+    if (!this.historyManager || this.pendingHistoryImports > 0) {
       return false;
     }
     const redone = this.historyManager.redo();
@@ -5096,6 +5294,7 @@ export class GeoEditor implements IControl {
    * Check if undo is available.
    */
   canUndo(): boolean {
+    if (this.pendingHistoryImports > 0) return false;
     return this.historyManager?.canUndo() ?? false;
   }
 
@@ -5103,6 +5302,7 @@ export class GeoEditor implements IControl {
    * Check if redo is available.
    */
   canRedo(): boolean {
+    if (this.pendingHistoryImports > 0) return false;
     return this.historyManager?.canRedo() ?? false;
   }
 
@@ -5129,13 +5329,18 @@ export class GeoEditor implements IControl {
       return null;
     }
 
+    const generation = this.geomanGeneration;
     const rawFeaturesApi = this.geoman.features;
     const featuresApi = new Proxy(rawFeaturesApi, {
       get: (target, prop, receiver) => {
         if (prop === "importGeoJsonFeature") {
           return (feature: Feature) => {
+            const sig = this.getFeatureGeometrySignature(feature);
+            if (this.geomanGeneration === generation) {
+              this.addSuppressedCreateSignature(sig);
+            }
             const imported = target.importGeoJsonFeature(feature);
-            this.trackInternalImport(imported);
+            this.trackInternalImport(imported, feature, generation);
             return imported;
           };
         }
@@ -5160,7 +5365,7 @@ export class GeoEditor implements IControl {
       !this.historyManager ||
       this.historyManager.isExecutingCommand() ||
       this.isPerformingCompositeOperation ||
-      this.pendingCompositeImports > 0
+      this.consumeSuppressedCreateSignature(feature)
     ) {
       return;
     }
@@ -5237,8 +5442,7 @@ export class GeoEditor implements IControl {
     if (
       !this.historyManager ||
       this.historyManager.isExecutingCommand() ||
-      this.isPerformingCompositeOperation ||
-      this.pendingCompositeImports > 0
+      this.isPerformingCompositeOperation
     ) {
       return;
     }

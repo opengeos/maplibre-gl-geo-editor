@@ -258,10 +258,110 @@ describe('UnionFeature', () => {
 
       expect(result.success).toBe(true);
       expect(result.result).not.toBeNull();
+      // Verify both bowtie lobes are retained (points outside dupAndUnclosed and third).
+      expect(turf.booleanPointInPolygon(turf.point([0.2, 0.5]), result.result!)).toBe(true);
+      expect(turf.booleanPointInPolygon(turf.point([0.2, 1.5]), result.result!)).toBe(true);
       // Preserves user properties while stripping internal Geoman IDs.
       expect(result.result?.properties?.name).toBe('bowtie');
       expect(result.result?.properties?.__gm_id).toBeUndefined();
       expect(result.result?.properties?.id).toBeUndefined();
+    });
+
+    it('preserves user properties.id when distinct from feature.id and strips namespaced Geoman keys', () => {
+      const poly = turf.polygon(
+        [
+          [
+            [0, 0],
+            [0, 2],
+            [2, 2],
+            [2, 0],
+            [0, 0],
+          ],
+        ],
+        { id: 'parcel-14', __gm_id: 'map-7', __gm_shape: 'polygon', zone: 'A' },
+        { id: 'map-7' },
+      );
+
+      const single = unionFeature.union([poly]);
+      expect(single.success).toBe(true);
+      expect(single.result?.properties?.id).toBe('parcel-14');
+      expect(single.result?.properties?.zone).toBe('A');
+      expect(single.result?.properties?.__gm_id).toBeUndefined();
+      expect(single.result?.properties?.__gm_shape).toBeUndefined();
+    });
+
+    it('rejects collinear zero-area rings instead of silently dropping them', () => {
+      const sq1 = turf.polygon([
+        [
+          [0, 0],
+          [0, 2],
+          [2, 2],
+          [2, 0],
+          [0, 0],
+        ],
+      ]);
+      const sq2 = turf.polygon([
+        [
+          [1, 0],
+          [1, 2],
+          [3, 2],
+          [3, 0],
+          [1, 0],
+        ],
+      ]);
+      const collinear = {
+        type: 'Feature' as const,
+        properties: {},
+        geometry: {
+          type: 'Polygon' as const,
+          coordinates: [
+            [
+              [0, 0],
+              [1, 1],
+              [2, 2],
+              [0, 0],
+            ],
+          ],
+        },
+      };
+
+      const result = unionFeature.union([sq1, sq2, collinear]);
+      expect(result.success).toBe(false);
+      expect(result.result).toBeNull();
+      expect(result.error).toMatch(/encloses no surface/i);
+    });
+
+    it('accepts valid unions with long diagonal edges without geodesic area false-rejections', () => {
+      const tri = turf.polygon([
+        [
+          [0, 0],
+          [70, 80],
+          [0, 80],
+          [0, 0],
+        ],
+      ]);
+      const sq1 = turf.polygon([
+        [
+          [5, 5],
+          [15, 5],
+          [15, 15],
+          [5, 15],
+          [5, 5],
+        ],
+      ]);
+      const sq2 = turf.polygon([
+        [
+          [6, 6],
+          [11, 6],
+          [11, 11],
+          [6, 11],
+          [6, 6],
+        ],
+      ]);
+
+      const result = unionFeature.union([tri, sq1, sq2]);
+      expect(result.success).toBe(true);
+      expect(result.result).not.toBeNull();
     });
 
     it('returns a clear validation error for invalid or non-polygon inputs', () => {

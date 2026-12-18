@@ -16,6 +16,7 @@ export class CreateFeatureCommand implements Command {
   private feature: Feature;
   private featureId: string | null = null;
   private context: CommandContext;
+  private attemptToken: number = 0;
 
   /**
    * Create a new CreateFeatureCommand.
@@ -33,6 +34,14 @@ export class CreateFeatureCommand implements Command {
   }
 
   /**
+   * Set the live Geoman feature ID directly when the import has already resolved.
+   */
+  setFeatureId(featureId: string): void {
+    this.attemptToken++;
+    this.featureId = featureId;
+  }
+
+  /**
    * Track the Geoman feature returned by an external `importGeoJsonFeature`
    * call so a subsequent `undo()` deletes the actual imported instance even
    * when Geoman assigns a new internal ID asynchronously.
@@ -40,8 +49,11 @@ export class CreateFeatureCommand implements Command {
   trackImported(
     imported: GeomanFeatureData | null | Promise<GeomanFeatureData | null>,
   ): void {
+    const token = ++this.attemptToken;
     whenImported(imported, (featureData) => {
-      this.featureId = String(featureData.id);
+      if (this.attemptToken === token) {
+        this.featureId = String(featureData.id);
+      }
     });
   }
 
@@ -60,6 +72,7 @@ export class CreateFeatureCommand implements Command {
    * Undo the create operation by deleting the feature.
    */
   undo(): void {
+    this.attemptToken++;
     if (!this.featureId) {
       return;
     }

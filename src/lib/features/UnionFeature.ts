@@ -9,7 +9,12 @@ import * as turf from '@turf/turf';
 import type { UnionOptions, UnionResult } from '../core/types';
 import { generateFeatureId } from '../utils/geometryUtils';
 
-const INTERNAL_PROPERTY_KEYS = new Set(['__gm_id', 'id', '_gm_id', 'shape']);
+const NAMESPACED_GEOMAN_PROPERTY_KEYS = new Set([
+  '__gm_id',
+  '_gm_id',
+  '__gm_shape',
+  'shape',
+]);
 
 function isFinitePosition(pos: unknown): pos is Position {
   return (
@@ -24,6 +29,73 @@ function isFinitePosition(pos: unknown): pos is Position {
 
 function samePosition(a: Position, b: Position, epsilon = 1e-12): boolean {
   return Math.abs(a[0] - b[0]) <= epsilon && Math.abs(a[1] - b[1]) <= epsilon;
+}
+
+/**
+ * Signed planar area of a closed ring via the shoelace formula (in coordinate units^2).
+ */
+function signedRingPlanarArea(ring: Position[]): number {
+  let sum = 0;
+  for (let i = 0; i < ring.length - 1; i++) {
+    sum += ring[i][0] * ring[i + 1][1] - ring[i + 1][0] * ring[i][1];
+  }
+  return sum / 2;
+}
+
+/**
+ * Check whether every vertex in a ring is collinear (encloses zero surface,
+ * even if self-crossing). Runs in O(n).
+ */
+function isCollinearRing(ring: Position[], epsilon = 1e-12): boolean {
+  const n = ring.length - 1; // last repeats first
+  if (n < 3) return true;
+  const x0 = ring[0][0];
+  const y0 = ring[0][1];
+  // Find the vertex farthest from ring[0] to form a stable baseline.
+  let farIdx = 1;
+  let maxDistSq = 0;
+  for (let i = 1; i < n; i++) {
+    const dx = ring[i][0] - x0;
+    const dy = ring[i][1] - y0;
+    const dSq = dx * dx + dy * dy;
+    if (dSq > maxDistSq) {
+      maxDistSq = dSq;
+      farIdx = i;
+    }
+  }
+  if (maxDistSq <= epsilon * epsilon) return true;
+  const bx = ring[farIdx][0] - x0;
+  const by = ring[farIdx][1] - y0;
+  const baseLen = Math.sqrt(maxDistSq);
+
+  for (let i = 1; i < n; i++) {
+    const px = ring[i][0] - x0;
+    const py = ring[i][1] - y0;
+    const cross = Math.abs(bx * py - by * px);
+    if (cross / baseLen > epsilon) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Planar area of a Polygon or MultiPolygon in coordinate space (matching polyclip).
+ */
+function planarGeometryArea(feature: Feature<Polygon | MultiPolygon>): number {
+  const geom = feature.geometry;
+  const polygons =
+    geom.type === 'Polygon' ? [geom.coordinates] : geom.coordinates;
+  let total = 0;
+  for (const rings of polygons) {
+    if (rings.length === 0) continue;
+    let polyArea = Math.abs(signedRingPlanarArea(rings[0]));
+    for (let r = 1; r < rings.length; r++) {
+      polyArea -= Math.abs(signedRingPlanarArea(rings[r]));
+    }
+    total += Math.max(0, polyArea);
+  }
+  return total;
 }
 
 function sanitizeRing(
@@ -48,7 +120,10 @@ function sanitizeRing(
     }
   }
 
-  if (cleaned.length > 1 && samePosition(cleaned[0], cleaned[cleaned.length - 1])) {
+  if (
+    cleaned.length > 1 &&
+    samePosition(cleaned[0], cleaned[cleaned.length - 1])
+  ) {
     cleaned.pop();
   }
 
@@ -58,7 +133,37 @@ function sanitizeRing(
 
   // Close the ring cleanly with exact first coordinate.
   cleaned.push([cleaned[0][0], cleaned[0][1]]);
+
+  if (isCollinearRing(cleaned)) {
+    return { error: `${label} is degenerate and encloses no surface` };
+  }
+
   return { ring: cleaned };
+}
+
+function unkinkParts(parts: Feature<Polygon>[]): Feature<Polygon>[] {
+  const repaired: Feature<Polygon>[] = [];
+  for (const poly of parts) {
+    if (poly.geometry.coordinates.length === 1) {
+      try {
+        const kinks = turf.kinks(poly);
+        if (kinks.features.length > 0) {
+          const unkinked = turf.unkinkPolygon(poly);
+          const validPieces = unkinked.features.filter(
+            (piece) => planarGeometryArea(piece) > 1e-12,
+          );
+          if (validPieces.length > 0) {
+            repaired.push(...validPieces);
+            continue;
+          }
+        }
+      } catch {
+        // Keep original part if unkink fails.
+      }
+    }
+    repaired.push(poly);
+  }
+  return repaired;
 }
 
 function validateAndExpandFeature(
@@ -107,12 +212,14 @@ function validateAndExpandFeature(
       const cleaned = turf.cleanCoords(poly) as Feature<Polygon>;
       if (
         cleaned.geometry.coordinates[0] &&
-        cleaned.geometry.coordinates[0].length >= 4
+        cleaned.geometry.coordinates[0].length >= 4 &&
+        !isCollinearRing(cleaned.geometry.coordinates[0])
       ) {
         poly = cleaned;
       }
     } catch {
-      // Keep sanitized ring coordinates if cleanCoords rejects a tiny edge.
+      // cleanCoords throws on collinear or collapsed rings; sanitized ring was
+      // already verified non-collinear above, so keep it (e.g. a bowtie).
     }
 
     try {
@@ -121,28 +228,24 @@ function validateAndExpandFeature(
       // Continue with existing winding order.
     }
 
-    // If a simple outer-ring polygon has self-intersections (kinks), split it
-    // into valid non-self-intersecting pieces before passing to polyclip.
-    if (poly.geometry.coordinates.length === 1) {
-      try {
-        const kinks = turf.kinks(poly);
-        if (kinks.features.length > 0) {
-          const unkinked = turf.unkinkPolygon(poly);
-          const validPieces = unkinked.features.filter((piece) => {
-            try {
-              return turf.area(piece) > 0;
-            } catch {
-              return false;
-            }
-          });
-          if (validPieces.length > 0) {
-            parts.push(...validPieces);
-            continue;
-          }
-        }
-      } catch {
-        // Fall through and attempt union with the rewound polygon directly.
+    // Detect bowtie/balanced self-intersections in O(n): signed area cancels to ~0
+    // even though vertices are non-collinear. Only then invoke unkink upfront.
+    const outerRing = poly.geometry.coordinates[0];
+    if (
+      poly.geometry.coordinates.length === 1 &&
+      Math.abs(signedRingPlanarArea(outerRing)) <= 1e-12
+    ) {
+      const repaired = unkinkParts([poly]);
+      const validPieces = repaired.filter(
+        (piece) => planarGeometryArea(piece) > 1e-12,
+      );
+      if (validPieces.length === 0) {
+        return {
+          error: `Feature ${index} polygon ${p} encloses no valid surface`,
+        };
       }
+      parts.push(...validPieces);
+      continue;
     }
 
     parts.push(poly);
@@ -175,24 +278,18 @@ function isReasonableUnionResult(
   }
 
   try {
-    const resultArea = turf.area(result);
+    // Compare planar areas in the same coordinate space that polyclip operates in
+    // so subdividing long diagonal edges never causes geodesic area drift.
+    const resultArea = planarGeometryArea(result);
     if (!Number.isFinite(resultArea)) return false;
 
-    const inputAreas = inputParts.map((part) => {
-      try {
-        return turf.area(part);
-      } catch {
-        return 0;
-      }
-    });
+    const inputAreas = inputParts.map((part) => planarGeometryArea(part));
     const maxInputArea = Math.max(0, ...inputAreas);
     const totalInputArea = inputAreas.reduce((sum, a) => sum + a, 0);
 
     if (maxInputArea > 0) {
-      // Union area cannot be smaller than the largest input or larger than the sum of inputs
-      // (allowing a small relative tolerance for spherical/planar projection differences).
-      const lowerBound = maxInputArea * 0.99;
-      const upperBound = totalInputArea * 1.01 + 1e-6;
+      const lowerBound = maxInputArea * (1 - 1e-6) - 1e-12;
+      const upperBound = totalInputArea * (1 + 1e-6) + 1e-12;
       if (resultArea < lowerBound || resultArea > upperBound) {
         return false;
       }
@@ -221,14 +318,33 @@ function unionPairwise(
 }
 
 function stripInternalProperties(
-  properties: GeoJsonProperties | undefined,
+  feature: Feature,
 ): Record<string, unknown> {
+  const properties: GeoJsonProperties | undefined = feature.properties;
   if (!properties) return {};
+  const featureIdStr =
+    feature.id !== undefined && feature.id !== null ? String(feature.id) : null;
+  const gmIdStr =
+    properties.__gm_id !== undefined && properties.__gm_id !== null
+      ? String(properties.__gm_id)
+      : null;
+
   const cleaned: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(properties)) {
-    if (!INTERNAL_PROPERTY_KEYS.has(key)) {
-      cleaned[key] = value;
+    if (NAMESPACED_GEOMAN_PROPERTY_KEYS.has(key)) {
+      continue;
     }
+    // Preserve user-supplied `properties.id` attributes unless they mirror the
+    // feature's top-level or Geoman ID.
+    if (
+      key === 'id' &&
+      value !== undefined &&
+      value !== null &&
+      (String(value) === featureIdStr || String(value) === gmIdStr)
+    ) {
+      continue;
+    }
+    cleaned[key] = value;
   }
   return cleaned;
 }
@@ -272,7 +388,7 @@ export class UnionFeature {
       const cloned = turf.clone(features[0]);
       cloned.id = generateFeatureId();
       cloned.properties = {
-        ...stripInternalProperties(cloned.properties),
+        ...stripInternalProperties(features[0]),
         ...(options?.properties ?? {}),
       };
       return {
@@ -298,13 +414,11 @@ export class UnionFeature {
         lastError = error;
       }
 
-      // Strategy 2: Iterative pairwise union (largest first for numerical stability).
+      // Strategy 2: Iterative pairwise union (largest planar area first).
       if (!result) {
-        const sortedParts = [...expandedParts].sort((a, b) => {
-          const areaA = turf.area(a);
-          const areaB = turf.area(b);
-          return areaB - areaA;
-        });
+        const sortedParts = [...expandedParts].sort(
+          (a, b) => planarGeometryArea(b) - planarGeometryArea(a),
+        );
         try {
           const candidate = unionPairwise(sortedParts);
           if (isReasonableUnionResult(candidate, expandedParts)) {
@@ -315,7 +429,20 @@ export class UnionFeature {
         }
       }
 
-      // Strategy 3: Truncate coordinates to eliminate floating-point slivers/degeneracies
+      // Strategy 3: Deferred self-intersection repair (avoids O(n^2) kinks scan on valid rings).
+      if (!result) {
+        const repaired = unkinkParts(expandedParts);
+        try {
+          const candidate = unionPairwise(repaired);
+          if (isReasonableUnionResult(candidate, repaired)) {
+            result = candidate;
+          }
+        } catch (error) {
+          lastError = error;
+        }
+      }
+
+      // Strategy 4: Truncate coordinates to eliminate floating-point slivers/degeneracies
       // that occasionally trip polyclip on 3+ touching/overlapping surfaces.
       if (!result) {
         for (const precision of [9, 7, 6]) {
@@ -324,7 +451,7 @@ export class UnionFeature {
               (p) => roundFeatureCoordinates(p, precision) as Feature<Polygon>,
             );
             const candidate = unionPairwise(rounded);
-            if (isReasonableUnionResult(candidate, expandedParts)) {
+            if (isReasonableUnionResult(candidate, rounded)) {
               result = candidate;
               break;
             }
@@ -347,7 +474,7 @@ export class UnionFeature {
 
       result.id = generateFeatureId();
       result.properties = {
-        ...stripInternalProperties(features[0].properties),
+        ...stripInternalProperties(features[0]),
         ...(options?.properties ?? {}),
       };
 
