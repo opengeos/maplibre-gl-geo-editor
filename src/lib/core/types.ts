@@ -84,6 +84,8 @@ export interface GeoEditorOptions {
   showLabels?: boolean;
   /** Default tolerance for line simplification */
   simplifyTolerance?: number;
+  /** Click hit-test tolerance in pixels for selecting thin lines and points (default: 15) */
+  selectionTolerance?: number;
   /** Enable snapping by default */
   snappingEnabled?: boolean;
   /** Expose Geoman's selected snap target (opt-in, tested with Geoman Free 0.9.1 and 0.10.10). */
