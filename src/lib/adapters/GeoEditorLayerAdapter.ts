@@ -73,6 +73,9 @@ export class GeoEditorLayerAdapter implements CustomLayerAdapter {
 
   setVisibility(_layerId: string, visible: boolean): void {
     this._visible = visible;
+    if (typeof this._control.setLayerVisibility === 'function') {
+      this._control.setLayerVisibility(visible);
+    }
     // Access the map through the control to toggle Geoman layer visibility
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const map = (this._control as any).map;
@@ -82,8 +85,12 @@ export class GeoEditorLayerAdapter implements CustomLayerAdapter {
     const style = map.getStyle();
     if (style?.layers) {
       for (const layer of style.layers) {
-        // Geoman creates layers with source IDs starting with 'geoman'
-        if (layer.source && typeof layer.source === 'string' && layer.source.startsWith('geoman')) {
+        // Geoman creates layers with source IDs starting with 'geoman' or 'gm_'
+        if (
+          layer.source &&
+          typeof layer.source === 'string' &&
+          (layer.source.startsWith('geoman') || layer.source.startsWith('gm_'))
+        ) {
           map.setLayoutProperty(layer.id, 'visibility', visible ? 'visible' : 'none');
         }
       }
