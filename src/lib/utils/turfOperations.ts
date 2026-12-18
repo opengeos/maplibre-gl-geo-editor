@@ -10,7 +10,7 @@ import type {
 } from 'geojson';
 
 /**
- * Safe wrapper for turf.union that handles edge cases
+ * Safe wrapper for turf.union that handles edge cases including 3+ polygons
  */
 export function safeUnion(
   features: Feature<Polygon | MultiPolygon>[]
@@ -19,8 +19,23 @@ export function safeUnion(
     if (features.length === 0) return null;
     if (features.length === 1) return turf.clone(features[0]);
 
-    const collection = turf.featureCollection(features);
-    return turf.union(collection) as Feature<Polygon | MultiPolygon> | null;
+    try {
+      const collection = turf.featureCollection(features);
+      const batch = turf.union(collection) as Feature<Polygon | MultiPolygon> | null;
+      if (batch) return batch;
+    } catch {
+      // Fall back to iterative pairwise union for multi-polygon stability.
+    }
+
+    let acc: Feature<Polygon | MultiPolygon> = turf.clone(features[0]);
+    for (let i = 1; i < features.length; i++) {
+      const merged = turf.union(
+        turf.featureCollection([acc, features[i]])
+      ) as Feature<Polygon | MultiPolygon> | null;
+      if (!merged) return null;
+      acc = merged;
+    }
+    return acc;
   } catch (error) {
     console.error('Union operation failed:', error);
     return null;

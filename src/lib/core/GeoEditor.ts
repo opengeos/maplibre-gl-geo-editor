@@ -186,6 +186,7 @@ export class GeoEditor implements IControl {
   private pendingEdits = new Map<string, Feature>();
   private boundEditBaselineHandler: (() => void) | null = null;
   private isPerformingCompositeOperation: boolean = false;
+  private pendingCompositeImports: number = 0;
 
   // Attribute editing panel
   private attributePanel: HTMLDivElement | null = null;
@@ -355,6 +356,7 @@ export class GeoEditor implements IControl {
     this.snappingModeChange = null;
     this.snappingModeChangeQueued = false;
     this.endingGeomanModes = new Map();
+    this.pendingCompositeImports = 0;
     this.setupGeomanEvents();
     this.applySnappingState();
 
@@ -2264,7 +2266,12 @@ export class GeoEditor implements IControl {
   addToSelection(feature: Feature, geomanData?: GeomanFeatureData): void {
     const resolvedGeomanData =
       geomanData ?? this.findGeomanDataForFeature(feature);
-    const featureId = String(resolvedGeomanData?.id ?? feature.id);
+    const rawId =
+      resolvedGeomanData?.id ?? this.getGeomanIdFromFeature(feature);
+    const featureId =
+      rawId !== undefined && rawId !== null
+        ? String(rawId)
+        : `selected-${Date.now()}-${this.state.selectedFeatures.length}`;
     const exists = this.state.selectedFeatures.some((s) => s.id === featureId);
     if (!exists) {
       this.state.selectedFeatures.push({
@@ -3149,16 +3156,55 @@ export class GeoEditor implements IControl {
    * Execute union on selected polygons
    */
   private executeUnion(): void {
-    const selected = this.getSelectedFeatures();
-    const polygons = getPolygonFeatures(selected);
+    const selectedEntries = this.state.selectedFeatures.map((entry) => {
+      const liveFeature = this.getGeomanFeature(entry.geomanData) ?? entry.feature;
+      const id =
+        entry.geomanData?.id ?? this.getGeomanIdFromFeature(liveFeature) ?? entry.id;
+      const featureWithId: Feature =
+        liveFeature.id !== undefined ? liveFeature : { ...liveFeature, id };
+      return {
+        feature: featureWithId,
+        geomanData: entry.geomanData ?? null,
+      };
+    });
 
-    if (polygons.length < 2) {
-      console.warn("Select at least 2 polygons to merge");
+    const polygonEntries = selectedEntries.filter((entry) =>
+      isPolygon(entry.feature),
+    );
+
+    if (selectedEntries.length !== polygonEntries.length) {
+      const error =
+        "Union requires all selected features to be Polygon or MultiPolygon geometries";
+      console.warn(error);
+      this.emitEvent("gm:union", {
+        result: null,
+        originals: [],
+        success: false,
+        error,
+      } satisfies UnionResult);
       return;
     }
 
+    if (polygonEntries.length < 2) {
+      const error = "Select at least 2 polygons to merge";
+      console.warn(error);
+      this.emitEvent("gm:union", {
+        result: null,
+        originals: polygonEntries.map((e) => e.feature as Feature<Polygon>),
+        success: false,
+        error,
+      } satisfies UnionResult);
+      return;
+    }
+
+    const polygons = polygonEntries.map((e) => e.feature) as Feature<
+      Polygon | import("geojson").MultiPolygon
+    >[];
     const result = this.unionFeature.union(polygons);
-    this.handleUnionResult(result);
+    this.handleUnionResult(
+      result,
+      polygonEntries.map((e) => e.geomanData),
+    );
   }
 
   /**
@@ -3463,6 +3509,39 @@ export class GeoEditor implements IControl {
   // Result Handlers
   // ============================================================================
 
+  private trackCompositeImport(
+    imported: GeomanFeatureData | null | Promise<GeomanFeatureData | null>,
+    createCommand?: CreateFeatureCommand,
+  ): void {
+    createCommand?.trackImported(imported);
+    this.trackInternalImport(imported);
+  }
+
+  private trackInternalImport(
+    imported: GeomanFeatureData | null | Promise<GeomanFeatureData | null>,
+  ): void {
+    if (
+      imported &&
+      typeof (imported as Promise<unknown>).then === "function"
+    ) {
+      this.pendingCompositeImports++;
+      (imported as Promise<GeomanFeatureData | null>).then(
+        () => {
+          this.pendingCompositeImports = Math.max(
+            0,
+            this.pendingCompositeImports - 1,
+          );
+        },
+        () => {
+          this.pendingCompositeImports = Math.max(
+            0,
+            this.pendingCompositeImports - 1,
+          );
+        },
+      );
+    }
+  }
+
   private handleSplitResult(result: SplitResult): void {
     if (!result.success) {
       console.warn("Split failed:", result.error);
@@ -3470,7 +3549,11 @@ export class GeoEditor implements IControl {
     }
 
     // Record composite operation before making changes
-    this.recordCompositeOperation([result.original], result.parts, "Split");
+    const createCommands = this.recordCompositeOperation(
+      [result.original],
+      result.parts,
+      "Split",
+    );
 
     // Set flag to prevent individual operations from being recorded
     this.isPerformingCompositeOperation = true;
@@ -3483,8 +3566,9 @@ export class GeoEditor implements IControl {
 
       // Add new parts
       if (this.geoman) {
-        result.parts.forEach((part) => {
-          this.geoman?.features.importGeoJsonFeature(part);
+        result.parts.forEach((part, index) => {
+          const imported = this.geoman?.features.importGeoJsonFeature(part) ?? null;
+          this.trackCompositeImport(imported, createCommands[index]);
           this.options.onFeatureCreate?.(part);
           this.lastCreatedFeature = part;
           this.logSelectedFeatureCollection("created", part);
@@ -3498,27 +3582,49 @@ export class GeoEditor implements IControl {
     this.disableAllModes();
   }
 
-  private handleUnionResult(result: UnionResult): void {
+  private handleUnionResult(
+    result: UnionResult,
+    originalGeomanData?: (GeomanFeatureData | null)[],
+  ): void {
     if (!result.success || !result.result) {
       console.warn("Union failed:", result.error);
+      this.emitEvent("gm:union", result);
       return;
     }
 
     // Record composite operation before making changes
-    this.recordCompositeOperation(result.originals, [result.result], "Union");
+    const createCommands = this.recordCompositeOperation(
+      result.originals,
+      [result.result],
+      "Union",
+    );
 
     // Set flag to prevent individual operations from being recorded
     this.isPerformingCompositeOperation = true;
 
     try {
-      // Remove original features using provided result data
-      this.deleteGeomanFeatures(result.originals);
+      // Remove original features using known Geoman handles first, falling back to lookup
+      result.originals.forEach((feature, index) => {
+        const geomanData =
+          originalGeomanData?.[index] ?? this.findGeomanDataForFeature(feature);
+        const fallbackId = this.getGeomanIdFromFeature(feature);
+        this.deleteGeomanFeatureData(geomanData, fallbackId ?? undefined);
+        if (fallbackId) {
+          this.options.onFeatureDelete?.(fallbackId);
+        }
+        this.lastDeletedFeature = feature;
+        this.lastDeletedFeatureId = fallbackId ?? null;
+        this.logSelectedFeatureCollection("deleted", feature);
+      });
       this.clearGeomanTemporaryFeatures();
       this.clearSelection();
 
       // Add merged feature
       if (this.geoman) {
-        this.geoman.features.importGeoJsonFeature(result.result);
+        const imported = this.geoman.features.importGeoJsonFeature(
+          result.result,
+        );
+        this.trackCompositeImport(imported, createCommands[0]);
         this.options.onFeatureCreate?.(result.result);
         this.lastCreatedFeature = result.result;
         this.logSelectedFeatureCollection("created", result.result);
@@ -3534,13 +3640,14 @@ export class GeoEditor implements IControl {
   private handleDifferenceResult(result: DifferenceResult): void {
     if (!result.success) {
       console.warn("Difference failed:", result.error);
+      this.emitEvent("gm:difference", result);
       return;
     }
 
     // Record composite operation before making changes
     const deletedFeatures = [result.base, ...result.subtracted];
     const createdFeatures = result.result ? [result.result] : [];
-    this.recordCompositeOperation(
+    const createCommands = this.recordCompositeOperation(
       deletedFeatures,
       createdFeatures,
       "Difference",
@@ -3557,7 +3664,10 @@ export class GeoEditor implements IControl {
 
       // Add result if not null (complete subtraction)
       if (result.result && this.geoman) {
-        this.geoman.features.importGeoJsonFeature(result.result);
+        const imported = this.geoman.features.importGeoJsonFeature(
+          result.result,
+        );
+        this.trackCompositeImport(imported, createCommands[0]);
         this.options.onFeatureCreate?.(result.result);
         this.lastCreatedFeature = result.result;
         this.logSelectedFeatureCollection("created", result.result);
@@ -3575,7 +3685,7 @@ export class GeoEditor implements IControl {
     options: { clearSelection: boolean; disableModes: boolean },
   ): void {
     // Record composite operation before making changes (simplify is delete + create)
-    this.recordCompositeOperation(
+    const createCommands = this.recordCompositeOperation(
       [result.original],
       [result.result],
       "Simplify",
@@ -3593,7 +3703,10 @@ export class GeoEditor implements IControl {
       if (this.geoman) {
         result.result.id =
           this.getGeomanIdFromFeature(result.original) ?? result.result.id;
-        this.geoman.features.importGeoJsonFeature(result.result);
+        const imported = this.geoman.features.importGeoJsonFeature(
+          result.result,
+        );
+        this.trackCompositeImport(imported, createCommands[0]);
         this.options.onFeatureEdit?.(result.result, result.original);
         this.lastEditedFeature = result.result;
       }
@@ -5016,8 +5129,23 @@ export class GeoEditor implements IControl {
       return null;
     }
 
+    const rawFeaturesApi = this.geoman.features;
+    const featuresApi = new Proxy(rawFeaturesApi, {
+      get: (target, prop, receiver) => {
+        if (prop === "importGeoJsonFeature") {
+          return (feature: Feature) => {
+            const imported = target.importGeoJsonFeature(feature);
+            this.trackInternalImport(imported);
+            return imported;
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
     return {
-      featuresApi: this.geoman.features,
+      featuresApi,
       onFeatureCreate: this.options.onFeatureCreate,
       onFeatureDelete: this.options.onFeatureDelete,
       onFeatureEdit: this.options.onFeatureEdit,
@@ -5031,7 +5159,8 @@ export class GeoEditor implements IControl {
     if (
       !this.historyManager ||
       this.historyManager.isExecutingCommand() ||
-      this.isPerformingCompositeOperation
+      this.isPerformingCompositeOperation ||
+      this.pendingCompositeImports > 0
     ) {
       return;
     }
@@ -5108,7 +5237,8 @@ export class GeoEditor implements IControl {
     if (
       !this.historyManager ||
       this.historyManager.isExecutingCommand() ||
-      this.isPerformingCompositeOperation
+      this.isPerformingCompositeOperation ||
+      this.pendingCompositeImports > 0
     ) {
       return;
     }
@@ -5129,17 +5259,18 @@ export class GeoEditor implements IControl {
     deletedFeatures: Feature[],
     createdFeatures: Feature[],
     description: string,
-  ): void {
+  ): CreateFeatureCommand[] {
     if (!this.historyManager || this.historyManager.isExecutingCommand()) {
-      return;
+      return [];
     }
 
     const context = this.getCommandContext();
     if (!context) {
-      return;
+      return [];
     }
 
     const commands: (DeleteFeatureCommand | CreateFeatureCommand)[] = [];
+    const createCommands: CreateFeatureCommand[] = [];
 
     // Add delete commands for original features
     for (const feature of deletedFeatures) {
@@ -5148,11 +5279,14 @@ export class GeoEditor implements IControl {
 
     // Add create commands for new features
     for (const feature of createdFeatures) {
-      commands.push(new CreateFeatureCommand(feature, context));
+      const cmd = new CreateFeatureCommand(feature, context);
+      commands.push(cmd);
+      createCommands.push(cmd);
     }
 
     const composite = new CompositeCommand(commands, description);
     this.historyManager.record(composite);
+    return createCommands;
   }
 
   /**

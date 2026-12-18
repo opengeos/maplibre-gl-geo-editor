@@ -33,14 +33,25 @@ export class CreateFeatureCommand implements Command {
   }
 
   /**
+   * Track the Geoman feature returned by an external `importGeoJsonFeature`
+   * call so a subsequent `undo()` deletes the actual imported instance even
+   * when Geoman assigns a new internal ID asynchronously.
+   */
+  trackImported(
+    imported: GeomanFeatureData | null | Promise<GeomanFeatureData | null>,
+  ): void {
+    whenImported(imported, (featureData) => {
+      this.featureId = String(featureData.id);
+    });
+  }
+
+  /**
    * Execute/redo the create operation by re-importing the feature.
    */
   execute(): void {
     const imported = this.context.featuresApi.importGeoJsonFeature(this.feature);
     if (imported) {
-      whenImported(imported, (featureData) => {
-        this.featureId = String(featureData.id);
-      });
+      this.trackImported(imported);
       this.context.onFeatureCreate?.(this.feature);
     }
   }
