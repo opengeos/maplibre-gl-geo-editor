@@ -39,7 +39,13 @@ import type {
   AttributeSchema,
   AttributeChangeEvent,
   SnapEvent,
+  VectorLayerTarget,
+  LayerTransferResult,
 } from "./types";
+import {
+  isFeatureCompatibleWithLayer,
+  prepareFeatureForLayer,
+} from "./layerClipboard";
 import { observeSnapping } from "./snapEvents";
 import { enhanceLineAndPolygonDrawing } from "./drawClosingAndSnapping";
 import { HistoryManager } from "./HistoryManager";
@@ -123,6 +129,15 @@ export class GeoEditor implements IControl {
   // Open the numerical-rotation popup on double-click / right-click in rotate mode.
   private boundRotateDblClick: ((e: MapMouseEvent) => void) | null = null;
   private boundRotateContextMenu: ((e: MapMouseEvent) => void) | null = null;
+  private boundFeatureContextMenu: ((e: MapMouseEvent) => void) | null = null;
+  private boundContextMenuDismiss: ((e: MouseEvent) => void) | null = null;
+
+  // Cross-layer vector transfer & clipboard state
+  private vectorLayers = new Map<string, VectorLayerTarget>();
+  private activeLayerId: string = "default";
+  private clipboardSourceLayerId: string = "default";
+  private clipboardMode: "copy" | "cut" = "copy";
+  private contextMenuEl: HTMLDivElement | null = null;
 
   // Selection mode state
   private isSelectMode: boolean = false;
@@ -239,6 +254,14 @@ export class GeoEditor implements IControl {
     this.snappingEnabled = this.options.snappingEnabled;
     this.topologyEnabled = this.options.topologyEnabled;
 
+    // Initialize vector layer targets for cross-layer copy/cut/paste/move
+    this.activeLayerId = this.options.activeLayerId || "default";
+    if (this.options.vectorLayers) {
+      for (const layer of this.options.vectorLayers) {
+        this.vectorLayers.set(layer.id, layer);
+      }
+    }
+
     // Initialize feature handlers
     this.copyFeature = new CopyFeature();
     this.simplifyFeature = new SimplifyFeature({
@@ -300,6 +323,7 @@ export class GeoEditor implements IControl {
     this.setupMultiDragHandler();
     this.setupEditBaselineHandler();
     this.setupDrawFinishHandlers();
+    this.setupContextMenuHandler();
 
     // Setup styledata listener to modify Geoman's vertex markers when layers change
     this.setupVertexMarkerStyleListener();
@@ -335,6 +359,8 @@ export class GeoEditor implements IControl {
     this.removeMultiDragHandler();
     this.removeEditBaselineHandler();
     this.removeDrawFinishHandlers();
+    this.removeContextMenuHandler();
+    this.closeContextMenu();
     this.removeVertexMarkerStyleListener();
     this.clearSelection();
     this.removeSelectionHighlight();
@@ -3479,38 +3505,627 @@ export class GeoEditor implements IControl {
   /**
    * Copy selected features to clipboard
    */
+  // ============================================================================
+  // Vector Layer Targets & Cross-Layer Copy / Cut / Paste / Move
+  // ============================================================================
+
+  /**
+   * Register a vector layer target for cross-layer paste and move operations.
+   */
+  registerVectorLayer(layer: VectorLayerTarget): void {
+    this.vectorLayers.set(layer.id, layer);
+  }
+
+  /**
+   * Unregister a vector layer target by ID.
+   */
+  unregisterVectorLayer(layerId: string): void {
+    this.vectorLayers.delete(layerId);
+  }
+
+  /**
+   * Replace all registered vector layer targets.
+   */
+  setVectorLayers(layers: VectorLayerTarget[]): void {
+    this.vectorLayers.clear();
+    for (const layer of layers) {
+      this.vectorLayers.set(layer.id, layer);
+    }
+  }
+
+  /**
+   * List all registered vector layer targets.
+   */
+  getVectorLayers(): VectorLayerTarget[] {
+    return [...this.vectorLayers.values()];
+  }
+
+  /**
+   * Set the active vector layer ID used as the default target for paste/draw.
+   */
+  setActiveLayer(layerId: string): void {
+    this.activeLayerId = layerId || "default";
+  }
+
+  /**
+   * Get the currently active vector layer ID.
+   */
+  getActiveLayerId(): string {
+    return this.activeLayerId;
+  }
+
+  private getSourceLayerIdForFeature(feature: Feature): string {
+    const tagged = (feature.properties as { __layer_id?: unknown } | undefined)
+      ?.__layer_id;
+    return typeof tagged === "string" && tagged.length > 0
+      ? tagged
+      : this.activeLayerId;
+  }
+
+  /**
+   * Copy selected features to clipboard, preserving exact geometry and attributes.
+   */
   copySelectedFeatures(): void {
-    const selected = this.getSelectedFeatures();
+    const selected = this.state.selectedFeatures.map(
+      (entry) => this.getGeomanFeature(entry.geomanData) ?? entry.feature,
+    );
     if (selected.length === 0) {
       console.warn("No features selected to copy");
       return;
     }
 
-    this.state.clipboard = this.copyFeature.copyMultiple(selected);
-    this.emitEvent("gm:copy", { features: selected });
+    this.state.clipboard = selected.map((f) => turf.clone(f));
+    this.clipboardSourceLayerId = this.getSourceLayerIdForFeature(selected[0]);
+    this.clipboardMode = "copy";
+    this.emitEvent("gm:copy", {
+      features: selected,
+      sourceLayerId: this.clipboardSourceLayerId,
+    });
   }
 
   /**
-   * Paste features from clipboard
+   * Cut selected features to clipboard (Ctrl+X), removing them from the source
+   * layer as a single undoable edit.
    */
-  pasteFeatures(): void {
-    if (this.state.clipboard.length === 0) {
-      console.warn("Clipboard is empty");
-      return;
+  cutSelectedFeatures(): Feature[] {
+    const selected = this.state.selectedFeatures.map(
+      (entry) => this.getGeomanFeature(entry.geomanData) ?? entry.feature,
+    );
+    if (selected.length === 0) {
+      console.warn("No features selected to cut");
+      return [];
     }
 
-    const pasted = this.copyFeature.copyMultiple(this.state.clipboard);
+    const sourceLayerId = this.getSourceLayerIdForFeature(selected[0]);
+    const sourceLayer = this.vectorLayers.get(sourceLayerId);
+    if (sourceLayer?.locked) {
+      console.warn(`Cannot cut features from locked layer "${sourceLayer.name}"`);
+      return [];
+    }
 
-    // Add features to the map
+    this.state.clipboard = selected.map((f) => turf.clone(f));
+    this.clipboardSourceLayerId = sourceLayerId;
+    this.clipboardMode = "cut";
+
+    this.deleteSelectedFeatures();
+    this.emitEvent("gm:cut", { features: selected, sourceLayerId });
+    return selected;
+  }
+
+  /**
+   * Paste features from clipboard into the active (or specified) vector layer,
+   * preserving compatible geometry and attributes and integrating with undo/redo.
+   */
+  pasteFeatures(options?: {
+    targetLayerId?: string;
+    offset?: [number, number];
+  }): LayerTransferResult {
+    const targetLayerId = options?.targetLayerId ?? this.activeLayerId;
+    if (this.state.clipboard.length === 0) {
+      console.warn("Clipboard is empty");
+      return {
+        success: false,
+        operation: "paste",
+        sourceLayerId: this.clipboardSourceLayerId,
+        targetLayerId,
+        transferred: [],
+        skipped: [],
+        error: "Clipboard is empty",
+      };
+    }
+
+    const targetLayer = this.vectorLayers.get(targetLayerId);
+    const sameLayer =
+      targetLayerId === this.clipboardSourceLayerId &&
+      this.clipboardMode === "copy";
+    const pasteOffset: [number, number] =
+      options?.offset ??
+      (sameLayer ? this.copyFeature.getOffset() : [0, 0]);
+
+    const transferred: Feature[] = [];
+    const skipped: Array<{ feature: Feature; reason: string }> = [];
+
+    for (const sourceFeature of this.state.clipboard) {
+      if (targetLayer) {
+        const compat = isFeatureCompatibleWithLayer(sourceFeature, targetLayer);
+        if (!compat.compatible) {
+          skipped.push({
+            feature: sourceFeature,
+            reason: compat.reason ?? "Incompatible target layer",
+          });
+          continue;
+        }
+      }
+      transferred.push(
+        prepareFeatureForLayer(sourceFeature, targetLayer, pasteOffset),
+      );
+    }
+
+    if (transferred.length === 0) {
+      const error =
+        skipped[0]?.reason ?? "No clipboard features are compatible with the target layer";
+      const failResult: LayerTransferResult = {
+        success: false,
+        operation: "paste",
+        sourceLayerId: this.clipboardSourceLayerId,
+        targetLayerId,
+        transferred: [],
+        skipped,
+        error,
+      };
+      this.options.onLayerTransfer?.(failResult);
+      this.emitEvent("gm:layertransfer", failResult);
+      return failResult;
+    }
+
+    const result: LayerTransferResult = {
+      success: true,
+      operation: "paste",
+      sourceLayerId: this.clipboardSourceLayerId,
+      targetLayerId,
+      transferred,
+      skipped,
+    };
+
+    // External vector layer callback path
+    if (targetLayer?.addFeatures) {
+      const targetAdd = targetLayer.addFeatures;
+      const targetRemove = targetLayer.removeFeatures;
+      const clonedForExternal = transferred.map((f) => turf.clone(f));
+      const ids = clonedForExternal.map((f) => String(f.id));
+
+      targetAdd(clonedForExternal);
+      this.recordHistoryCommand({
+        description: `Paste ${clonedForExternal.length} feature${clonedForExternal.length === 1 ? "" : "s"} to ${targetLayer.name}`,
+        type: "create",
+        execute: () => {
+          targetAdd(clonedForExternal.map((f) => turf.clone(f)));
+        },
+        undo: () => {
+          targetRemove?.(ids);
+        },
+      });
+      this.emitEvent("gm:paste", {
+        features: transferred,
+        targetLayerId,
+        skipped,
+      });
+      this.options.onLayerTransfer?.(result);
+      this.emitEvent("gm:layertransfer", result);
+      return result;
+    }
+
+    // Default Geoman-backed layer path (with single undoable history entry)
     if (this.geoman) {
-      pasted.forEach((feature) => {
-        this.geoman?.features.importGeoJsonFeature(feature);
-        this.options.onFeatureCreate?.(feature);
-        this.lastCreatedFeature = feature;
+      this.stageCompositeReplacements(
+        transferred,
+        (importedHandles) => {
+          transferred.forEach((feature) => {
+            this.options.onFeatureCreate?.(feature);
+            this.lastCreatedFeature = feature;
+          });
+          const createCommands = this.recordCompositeOperation(
+            [],
+            transferred,
+            `Paste ${transferred.length} feature${transferred.length === 1 ? "" : "s"}`,
+          );
+          importedHandles.forEach((fd, index) => {
+            createCommands[index]?.setFeatureId(String(fd.id));
+          });
+          this.emitEvent("gm:paste", {
+            features: transferred,
+            targetLayerId,
+            skipped,
+          });
+          this.options.onLayerTransfer?.(result);
+          this.emitEvent("gm:layertransfer", result);
+        },
+        (reason) => {
+          const failResult: LayerTransferResult = {
+            ...result,
+            success: false,
+            transferred: [],
+            error: reason,
+          };
+          this.options.onLayerTransfer?.(failResult);
+          this.emitEvent("gm:layertransfer", failResult);
+        },
+      );
+      return result;
+    }
+
+    this.emitEvent("gm:paste", {
+      features: transferred,
+      targetLayerId,
+      skipped,
+    });
+    this.options.onLayerTransfer?.(result);
+    this.emitEvent("gm:layertransfer", result);
+    return result;
+  }
+
+  /**
+   * Move all compatible selected features from their current layer to
+   * `targetLayerId` in a single undoable operation, preserving geometry and
+   * compatible attributes.
+   */
+  moveSelectedFeaturesToLayer(targetLayerId: string): LayerTransferResult {
+    const selectedEntries = this.state.selectedFeatures.map((entry) => {
+      const liveFeature = this.getGeomanFeature(entry.geomanData) ?? entry.feature;
+      const id =
+        entry.geomanData?.id ??
+        this.getGeomanIdFromFeature(liveFeature) ??
+        entry.id;
+      const featureWithId: Feature =
+        liveFeature.id !== undefined ? liveFeature : { ...liveFeature, id };
+      return { feature: featureWithId, geomanData: entry.geomanData ?? null };
+    });
+
+    const sourceLayerId =
+      selectedEntries.length > 0
+        ? this.getSourceLayerIdForFeature(selectedEntries[0].feature)
+        : this.activeLayerId;
+
+    if (selectedEntries.length === 0) {
+      return {
+        success: false,
+        operation: "move",
+        sourceLayerId,
+        targetLayerId,
+        transferred: [],
+        skipped: [],
+        error: "No features selected to move",
+      };
+    }
+
+    const targetLayer = this.vectorLayers.get(targetLayerId);
+    if (!targetLayer) {
+      const failResult: LayerTransferResult = {
+        success: false,
+        operation: "move",
+        sourceLayerId,
+        targetLayerId,
+        transferred: [],
+        skipped: selectedEntries.map((e) => ({
+          feature: e.feature,
+          reason: `Target layer "${targetLayerId}" not found`,
+        })),
+        error: `Target layer "${targetLayerId}" not found`,
+      };
+      this.options.onLayerTransfer?.(failResult);
+      this.emitEvent("gm:layertransfer", failResult);
+      return failResult;
+    }
+
+    const sourceLayer = this.vectorLayers.get(sourceLayerId);
+    if (sourceLayer?.locked) {
+      const failResult: LayerTransferResult = {
+        success: false,
+        operation: "move",
+        sourceLayerId,
+        targetLayerId,
+        transferred: [],
+        skipped: selectedEntries.map((e) => ({
+          feature: e.feature,
+          reason: `Source layer "${sourceLayer.name}" is locked`,
+        })),
+        error: `Source layer "${sourceLayer.name}" is locked`,
+      };
+      this.options.onLayerTransfer?.(failResult);
+      this.emitEvent("gm:layertransfer", failResult);
+      return failResult;
+    }
+
+    const movableOriginals: Feature[] = [];
+    const transferred: Feature[] = [];
+    const skipped: Array<{ feature: Feature; reason: string }> = [];
+
+    for (const entry of selectedEntries) {
+      const compat = isFeatureCompatibleWithLayer(entry.feature, targetLayer);
+      if (!compat.compatible) {
+        skipped.push({
+          feature: entry.feature,
+          reason: compat.reason ?? "Incompatible target layer",
+        });
+        continue;
+      }
+      movableOriginals.push(turf.clone(entry.feature));
+      transferred.push(prepareFeatureForLayer(entry.feature, targetLayer, [0, 0]));
+    }
+
+    if (transferred.length === 0) {
+      const failResult: LayerTransferResult = {
+        success: false,
+        operation: "move",
+        sourceLayerId,
+        targetLayerId,
+        transferred: [],
+        skipped,
+        error:
+          skipped[0]?.reason ??
+          `No selected features are compatible with "${targetLayer.name}"`,
+      };
+      this.options.onLayerTransfer?.(failResult);
+      this.emitEvent("gm:layertransfer", failResult);
+      return failResult;
+    }
+
+    const result: LayerTransferResult = {
+      success: true,
+      operation: "move",
+      sourceLayerId,
+      targetLayerId,
+      transferred,
+      skipped,
+    };
+
+    const description = `Move ${transferred.length} feature${transferred.length === 1 ? "" : "s"} to ${targetLayer.name}`;
+
+    // External target layer path: delete originals from Geoman + insert into target layer in one undoable command.
+    if (targetLayer.addFeatures) {
+      const targetAdd = targetLayer.addFeatures;
+      const targetRemove = targetLayer.removeFeatures;
+      const clonedTarget = transferred.map((f) => turf.clone(f));
+      const targetIds = clonedTarget.map((f) => String(f.id));
+      const context = this.getCommandContext();
+
+      this.isPerformingCompositeOperation = true;
+      try {
+        this.deleteGeomanFeatures(movableOriginals);
+        this.clearSelection();
+        targetAdd(clonedTarget);
+      } finally {
+        this.isPerformingCompositeOperation = false;
+      }
+
+      if (context) {
+        const subCommands: Command[] = [
+          ...movableOriginals.map(
+            (orig) => new DeleteFeatureCommand(orig, context),
+          ),
+          {
+            description: `Add moved features to ${targetLayer.name}`,
+            type: "create",
+            execute: () => {
+              targetAdd(clonedTarget.map((f) => turf.clone(f)));
+            },
+            undo: () => {
+              targetRemove?.(targetIds);
+            },
+          },
+        ];
+        this.recordHistoryCommand(new CompositeCommand(subCommands, description));
+      }
+
+      this.options.onLayerTransfer?.(result);
+      this.emitEvent("gm:layertransfer", result);
+      return result;
+    }
+
+    // Geoman-backed target layer path: replace originals with layer-tagged features in one undoable edit.
+    this.stageCompositeReplacements(
+      transferred,
+      (importedHandles) => {
+        this.isPerformingCompositeOperation = true;
+        try {
+          this.deleteGeomanFeatures(movableOriginals);
+          this.clearGeomanTemporaryFeatures();
+          this.clearSelection();
+          transferred.forEach((f) => {
+            this.options.onFeatureCreate?.(f);
+            this.lastCreatedFeature = f;
+          });
+        } finally {
+          this.isPerformingCompositeOperation = false;
+        }
+
+        const createCommands = this.recordCompositeOperation(
+          movableOriginals,
+          transferred,
+          description,
+        );
+        importedHandles.forEach((fd, index) => {
+          createCommands[index]?.setFeatureId(String(fd.id));
+        });
+
+        this.options.onLayerTransfer?.(result);
+        this.emitEvent("gm:layertransfer", result);
+      },
+      (reason) => {
+        const failResult: LayerTransferResult = {
+          ...result,
+          success: false,
+          transferred: [],
+          error: reason,
+        };
+        this.options.onLayerTransfer?.(failResult);
+        this.emitEvent("gm:layertransfer", failResult);
+      },
+    );
+
+    return result;
+  }
+
+  /**
+   * Setup right-click context menu for Copy, Cut, Paste, and "Move selected features to layer…".
+   */
+  private setupContextMenuHandler(): void {
+    if (!this.map || !this.options.enableContextMenu) return;
+
+    this.boundFeatureContextMenu = (e: MapMouseEvent) => {
+      // Do not interfere with drawing finish or rotate right-click gestures.
+      if (
+        this.state.activeDrawMode === "polygon" ||
+        this.state.activeDrawMode === "massing" ||
+        this.state.activeDrawMode === "line" ||
+        this.state.activeEditMode === "rotate" ||
+        this.state.collapsed
+      ) {
+        return;
+      }
+
+      const hasSelection = this.state.selectedFeatures.length > 0;
+      const hasClipboard = this.state.clipboard.length > 0;
+      if (!hasSelection && !hasClipboard) {
+        this.closeContextMenu();
+        return;
+      }
+
+      e.preventDefault();
+      this.openContextMenu(e.point.x, e.point.y);
+    };
+
+    this.boundContextMenuDismiss = (e: MouseEvent) => {
+      if (
+        this.contextMenuEl &&
+        e.target instanceof Node &&
+        !this.contextMenuEl.contains(e.target)
+      ) {
+        this.closeContextMenu();
+      }
+    };
+
+    this.map.on("contextmenu", this.boundFeatureContextMenu);
+    document.addEventListener("mousedown", this.boundContextMenuDismiss);
+  }
+
+  private removeContextMenuHandler(): void {
+    if (this.map && this.boundFeatureContextMenu) {
+      this.map.off("contextmenu", this.boundFeatureContextMenu);
+      this.boundFeatureContextMenu = null;
+    }
+    if (this.boundContextMenuDismiss) {
+      document.removeEventListener("mousedown", this.boundContextMenuDismiss);
+      this.boundContextMenuDismiss = null;
+    }
+  }
+
+  /**
+   * Open the feature transfer context menu at container pixel coordinates (x, y).
+   */
+  openContextMenu(x: number, y: number): void {
+    this.closeContextMenu();
+    const container = this.map?.getContainer?.() ?? document.body;
+
+    const menu = document.createElement("div");
+    menu.className = `${CSS_PREFIX}-context-menu`;
+    menu.setAttribute("role", "menu");
+    menu.style.left = `${Math.max(4, x)}px`;
+    menu.style.top = `${Math.max(4, y)}px`;
+
+    const selected = this.getSelectedFeatures();
+    const hasSelection = selected.length > 0;
+    const hasClipboard = this.state.clipboard.length > 0;
+
+    const addItem = (
+      label: string,
+      onClick: () => void,
+      opts: { shortcut?: string; disabled?: boolean; title?: string; dataAction?: string } = {},
+    ) => {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = `${CSS_PREFIX}-context-menu-item`;
+      item.setAttribute("role", "menuitem");
+      if (opts.dataAction) item.dataset.contextAction = opts.dataAction;
+      if (opts.disabled) item.disabled = true;
+      if (opts.title) item.title = opts.title;
+
+      const textSpan = document.createElement("span");
+      textSpan.textContent = label;
+      item.appendChild(textSpan);
+
+      if (opts.shortcut) {
+        const keySpan = document.createElement("span");
+        keySpan.className = `${CSS_PREFIX}-context-menu-shortcut`;
+        keySpan.textContent = opts.shortcut;
+        item.appendChild(keySpan);
+      }
+
+      item.addEventListener("click", () => {
+        this.closeContextMenu();
+        onClick();
+      });
+      menu.appendChild(item);
+    };
+
+    if (hasSelection) {
+      addItem("Copy", () => this.copySelectedFeatures(), {
+        shortcut: "Ctrl+C",
+        dataAction: "copy",
+      });
+      addItem("Cut", () => this.cutSelectedFeatures(), {
+        shortcut: "Ctrl+X",
+        dataAction: "cut",
       });
     }
 
-    this.emitEvent("gm:paste", { features: pasted });
+    if (hasClipboard) {
+      addItem("Paste", () => this.pasteFeatures(), {
+        shortcut: "Ctrl+V",
+        dataAction: "paste",
+      });
+    }
+
+    const otherLayers = this.getVectorLayers().filter(
+      (layer) => layer.id !== this.activeLayerId,
+    );
+    if (hasSelection && otherLayers.length > 0) {
+      const divider = document.createElement("div");
+      divider.className = `${CSS_PREFIX}-context-menu-divider`;
+      menu.appendChild(divider);
+
+      const header = document.createElement("div");
+      header.className = `${CSS_PREFIX}-context-menu-label`;
+      header.textContent = "Move selected features to layer…";
+      menu.appendChild(header);
+
+      for (const layer of otherLayers) {
+        const anyCompatible = selected.some(
+          (f) => isFeatureCompatibleWithLayer(f, layer).compatible,
+        );
+        const firstReason = !anyCompatible
+          ? isFeatureCompatibleWithLayer(selected[0], layer).reason
+          : undefined;
+        addItem(layer.name, () => this.moveSelectedFeaturesToLayer(layer.id), {
+          disabled: !anyCompatible,
+          title: firstReason,
+          dataAction: `move:${layer.id}`,
+        });
+      }
+    }
+
+    this.contextMenuEl = menu;
+    container.appendChild(menu);
+  }
+
+  /**
+   * Close the feature transfer context menu if open.
+   */
+  closeContextMenu(): void {
+    if (this.contextMenuEl) {
+      this.contextMenuEl.remove();
+      this.contextMenuEl = null;
+    }
   }
 
   /**
@@ -4255,6 +4870,7 @@ export class GeoEditor implements IControl {
     }
 
     if (this.state.collapsed) {
+      this.closeContextMenu();
       if (this.state.selectedFeatures.length > 0) {
         this.clearSelection();
       }
@@ -5082,14 +5698,22 @@ export class GeoEditor implements IControl {
         return;
       }
       // Ctrl/Cmd + C
-      if ((e.ctrlKey || e.metaKey) && e.key === "c") {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
         this.copySelectedFeatures();
         e.preventDefault();
+        return;
+      }
+      // Ctrl/Cmd + X
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "x") {
+        this.cutSelectedFeatures();
+        e.preventDefault();
+        return;
       }
       // Ctrl/Cmd + V
-      if ((e.ctrlKey || e.metaKey) && e.key === "v") {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") {
         this.pasteFeatures();
         e.preventDefault();
+        return;
       }
       // Delete
       if (
@@ -5110,6 +5734,10 @@ export class GeoEditor implements IControl {
       }
       // Escape
       if (e.key === "Escape") {
+        if (this.contextMenuEl) {
+          this.closeContextMenu();
+          return;
+        }
         if (this.pendingOperation) {
           this.cancelPendingOperation();
         } else {

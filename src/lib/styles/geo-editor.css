@@ -944,3 +944,66 @@
 .marker-wrapper svg path {
   fill-opacity: 0.5 !important;
 }
+
+/* ============================================================================
+   Context Menu (Copy, Cut, Paste, Move to Layer)
+   ============================================================================ */
+
+.geo-editor-context-menu {
+  position: absolute;
+  min-width: 210px;
+  background: #fff;
+  border: 1px solid #d9dee3;
+  border-radius: 6px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16);
+  padding: 4px 0;
+  z-index: 1005;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 13px;
+  color: #222;
+}
+
+.geo-editor-context-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 7px 12px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.geo-editor-context-menu-item:hover:not(:disabled) {
+  background: #eef5ff;
+  color: #0b5ed7;
+}
+
+.geo-editor-context-menu-item:disabled {
+  color: #9aa0a6;
+  cursor: not-allowed;
+}
+
+.geo-editor-context-menu-shortcut {
+  font-size: 11px;
+  color: #6c757d;
+  margin-left: 16px;
+}
+
+.geo-editor-context-menu-divider {
+  height: 1px;
+  background: #e9ecef;
+  margin: 4px 0;
+}
+
+.geo-editor-context-menu-label {
+  padding: 5px 12px 3px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: #6c757d;
+}
