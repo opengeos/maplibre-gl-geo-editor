@@ -1299,3 +1299,132 @@
   border-radius: 4px;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
 }
+
+/* ============================================================================
+   Exact Dimensions Input Panel (Issue #79)
+   ============================================================================ */
+
+.geo-editor-dimensions-panel {
+  position: absolute;
+  top: 0;
+  left: calc(100% + 8px);
+  z-index: 1003;
+  width: 248px;
+  background: #fff;
+  border: 1px solid #d0d7de;
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+  padding: 10px 12px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 12px;
+  color: #222;
+}
+
+.geo-editor-dimensions-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 600;
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid #eee;
+}
+
+.maplibregl-ctrl-group button.geo-editor-dimensions-close,
+.geo-editor-dimensions-close {
+  width: auto;
+  height: auto;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+  color: #666;
+  padding: 2px 4px;
+}
+
+.geo-editor-dimensions-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.geo-editor-dimensions-input,
+.geo-editor-dimensions-select {
+  width: 104px;
+  padding: 3px 6px;
+  border: 1px solid #d0d7de;
+  border-radius: 4px;
+  font-size: 12px;
+  box-sizing: border-box;
+}
+
+.geo-editor-dimensions-input--invalid {
+  border-color: #dc2626;
+  background: #fef2f2;
+}
+
+.geo-editor-dimensions-error {
+  color: #dc2626;
+  font-size: 11px;
+  margin: 4px 0 6px;
+}
+
+.geo-editor-dimensions-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.maplibregl-ctrl-group button.geo-editor-dimensions-apply,
+.geo-editor-dimensions-apply {
+  flex: 1;
+  width: auto;
+  height: auto;
+  padding: 6px 12px;
+  border: none;
+  border-radius: 4px;
+  background: #2563eb;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.maplibregl-ctrl-group button.geo-editor-dimensions-apply:hover:not(:disabled),
+.geo-editor-dimensions-apply:hover:not(:disabled) {
+  background: #1d4ed8;
+}
+
+.maplibregl-ctrl-group button.geo-editor-dimensions-apply:disabled,
+.geo-editor-dimensions-apply:disabled {
+  background: #9ca3af;
+  color: #fff;
+  cursor: not-allowed;
+}
+
+.maplibregl-ctrl-group button.geo-editor-dimensions-clear,
+.geo-editor-dimensions-clear {
+  width: auto;
+  height: auto;
+  padding: 6px 12px;
+  border: 1px solid #d0d7de;
+  border-radius: 4px;
+  background: #fff;
+  color: #333;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.maplibregl-ctrl-group button.geo-editor-dimensions-clear:hover,
+.geo-editor-dimensions-clear:hover {
+  background: #f3f4f6;
+}
+
+.geo-editor-dimensions-hint {
+  font-size: 11px;
+  color: #666;
+  margin: 4px 0 8px;
+}

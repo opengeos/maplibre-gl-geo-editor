@@ -139,6 +139,12 @@ export interface GeoEditorOptions {
   showSnapSettings?: boolean;
   /** Callback fired when snap targets or tolerance change */
   onSnapTargetsChange?: (targets: SnapTargetConfig, tolerance: number) => void;
+  /** Default distance unit for exact numeric dimension inputs (default: 'm') */
+  exactDimensionUnit?: DistanceUnit;
+  /** Show the exact dimensions toolbar toggle button (default: true) */
+  showDimensionsButton?: boolean;
+  /** Callback fired when exact numeric dimensions are applied */
+  onExactDimensionApply?: (result: ExactDimensionApplyResult) => void;
   /** Expose Geoman's selected snap target (opt-in, tested with Geoman Free 0.9.1 and 0.10.10). */
   snapEventsEnabled?: boolean;
   /** Called for each resolved snap preview; this does not mean a vertex was committed. */
@@ -266,6 +272,7 @@ export type GeoEditorOptionsRequired = Required<
     | "onLayerSave"
     | "snapTargets"
     | "onSnapTargetsChange"
+    | "onExactDimensionApply"
   >
 > & {
   attributeSchema: AttributeSchema | undefined;
@@ -284,6 +291,9 @@ export type GeoEditorOptionsRequired = Required<
   snapTargets: Partial<SnapTargetConfig> | undefined;
   onSnapTargetsChange:
     | ((targets: SnapTargetConfig, tolerance: number) => void)
+    | undefined;
+  onExactDimensionApply:
+    | ((result: ExactDimensionApplyResult) => void)
     | undefined;
 };
 
@@ -538,6 +548,7 @@ export interface GeoEditorEventMap {
   "gm:layersave": LayerSaveResult;
   "gm:snaptargetschange": { targets: SnapTargetConfig; tolerance: number };
   "gm:snapfeedback": SnapMatch | null;
+  "gm:exactdimensionapply": ExactDimensionApplyResult;
 }
 
 export type GeoEditorEventType = keyof GeoEditorEventMap;
@@ -874,4 +885,46 @@ export interface SnapMatch {
   distancePx: number;
   featureId?: string | number;
   label: string;
+}
+
+// ============================================================================
+// Exact Dimensions Input Types
+// ============================================================================
+
+export type DistanceUnit = "m" | "km" | "ft" | "mi";
+
+export type ExactDimensionTool =
+  | "circle"
+  | "rectangle"
+  | "ellipse"
+  | "line"
+  | "polygon"
+  | "massing";
+
+export interface ExactDimensionValues {
+  unit?: DistanceUnit;
+  radius?: number;
+  width?: number;
+  height?: number;
+  depth?: number;
+  elevation?: number;
+  semiMajor?: number;
+  semiMinor?: number;
+  length?: number;
+  bearing?: number;
+  sideLength?: number;
+  sides?: number;
+}
+
+export interface ExactDimensionValidationResult {
+  valid: boolean;
+  errors: Record<string, string>;
+}
+
+export interface ExactDimensionApplyResult {
+  success: boolean;
+  tool: ExactDimensionTool;
+  feature?: Feature;
+  values: ExactDimensionValues;
+  errors?: Record<string, string>;
 }

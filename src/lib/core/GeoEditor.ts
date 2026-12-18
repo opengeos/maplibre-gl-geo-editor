@@ -51,7 +51,21 @@ import type {
   SnapTargetType,
   SnapTargetConfig,
   SnapMatch,
+  DistanceUnit,
+  ExactDimensionTool,
+  ExactDimensionValues,
+  ExactDimensionApplyResult,
 } from "./types";
+import {
+  DIMENSION_TOOL_FIELDS,
+  buildExactDimensionFeature,
+  deriveDimensionsFromPointer,
+  fromMeters,
+  getDefaultDimensionValues,
+  isExactDimensionTool,
+  toMeters,
+  validateExactDimensions,
+} from "./exactDimensions";
 import {
   DEFAULT_SNAP_TARGETS,
   SNAP_TARGET_LABELS,
@@ -190,6 +204,15 @@ export class GeoEditor implements IControl {
   private snapTargetsPanelEl: HTMLDivElement | null = null;
   private boundSnapPreviewMove: ((e: MapMouseEvent) => void) | null = null;
   private boundSnapPreviewLeave: (() => void) | null = null;
+
+  // Exact dimensions input & live preview state (Issue #79)
+  private exactDimensionUnit: DistanceUnit = "m";
+  private exactDimensionAnchor: [number, number] | null = null;
+  private exactDimensionValues: ExactDimensionValues = {};
+  private exactDimensionPreviewFeature: Feature | null = null;
+  private dimensionsPanelEl: HTMLDivElement | null = null;
+  private boundDimensionsClick: ((e: MapMouseEvent) => void) | null = null;
+  private boundDimensionsMove: ((e: MapMouseEvent) => void) | null = null;
   // The snapping helper change Geoman is still running, and whether snapping
   // was re-applied while it ran (see applyGeomanSnappingMode).
   private snappingModeChange: Promise<void> | null = null;
@@ -307,6 +330,7 @@ export class GeoEditor implements IControl {
         : this.options.snapTolerance;
     this.hasCustomSnapConfig =
       options.snapTargets !== undefined || options.snapTolerance !== undefined;
+    this.exactDimensionUnit = this.options.exactDimensionUnit || "m";
     this.topologyEnabled = this.options.topologyEnabled;
 
     // Initialize vector layer targets for cross-layer copy/cut/paste/move
@@ -412,6 +436,7 @@ export class GeoEditor implements IControl {
     this.setupDrawFinishHandlers();
     this.setupContextMenuHandler();
     this.setupSnapFeedbackHandler();
+    this.setupDimensionsPointerSync();
 
     // Setup styledata listener to modify Geoman's vertex markers when layers change
     this.setupVertexMarkerStyleListener();
@@ -441,6 +466,9 @@ export class GeoEditor implements IControl {
     this.clearSelectableSnapPatch();
     this.removeSnapFeedbackHandler();
     this.closeSnapTargetsPanel();
+    this.removeDimensionsPointerSync();
+    this.closeDimensionsPanel();
+    this.clearExactDimensionsPreview();
     this.unsubscribeHistoryAdapter?.();
     this.unsubscribeHistoryAdapter = null;
     this.removeKeyboardShortcuts();
@@ -1740,6 +1768,21 @@ export class GeoEditor implements IControl {
 
     this.state.activeDrawMode = mode;
     this.state.isDrawing = true;
+    if (isExactDimensionTool(mode)) {
+      this.exactDimensionValues = getDefaultDimensionValues(
+        mode,
+        this.exactDimensionUnit,
+      );
+      if (this.dimensionsPanelEl) {
+        this.renderDimensionsPanelContents();
+        this.updateExactDimensionsPreviewFromState();
+      }
+    } else {
+      this.clearExactDimensionsPreview();
+      if (this.dimensionsPanelEl) {
+        this.renderDimensionsPanelContents();
+      }
+    }
     this.options.onModeChange?.(mode);
     this.updateToolbarState();
   }
@@ -1967,6 +2010,10 @@ export class GeoEditor implements IControl {
     this.state.activeDrawMode = null;
     this.state.activeEditMode = null;
     this.updateSnapFeedback(null);
+    this.clearExactDimensionsPreview();
+    if (this.dimensionsPanelEl) {
+      this.renderDimensionsPanelContents();
+    }
     if (!this.hasCustomSnapConfig) {
       this.clearSelectableSnapPatch();
     }
@@ -5531,6 +5578,21 @@ export class GeoEditor implements IControl {
       buttons.appendChild(lockBtn);
     }
 
+    if (this.options.showDimensionsButton) {
+      const dimBtn = document.createElement("button");
+      dimBtn.className = `${CSS_PREFIX}-tool-button`;
+      dimBtn.dataset.helper = "dimensions";
+      dimBtn.setAttribute("aria-label", "Exact dimensions input");
+      dimBtn.title = "Enter exact dimensions for drawing tools";
+      dimBtn.innerHTML =
+        '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M21 6H3c-1.1 0-2 .9-2 2v8c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm0 10H3V8h2v4h2V8h2v4h2V8h2v4h2V8h2v4h2V8h2v8z" fill="currentColor"/></svg>';
+      dimBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.toggleDimensionsPanel();
+      });
+      buttons.appendChild(dimBtn);
+    }
+
     group.appendChild(buttons);
     return group;
   }
@@ -6382,6 +6444,538 @@ export class GeoEditor implements IControl {
     mapContainer.appendChild(el);
     this.snapFeedbackEl = el;
     return el;
+  }
+
+  // ============================================================================
+  // Exact Numeric Dimensions Input & Live Preview (Issue #79)
+  // ============================================================================
+
+  getExactDimensionUnit(): DistanceUnit {
+    return this.exactDimensionUnit;
+  }
+
+  setExactDimensionUnit(unit: DistanceUnit): void {
+    const prevUnit = this.exactDimensionUnit;
+    if (prevUnit === unit) return;
+    const tool = this.getActiveDimensionTool();
+    if (tool) {
+      for (const field of DIMENSION_TOOL_FIELDS[tool]) {
+        const val = this.exactDimensionValues[field.key];
+        if (field.isDistance && typeof val === "number" && Number.isFinite(val)) {
+          this.exactDimensionValues[field.key] = Number(
+            fromMeters(toMeters(val, prevUnit), unit).toFixed(3),
+          );
+        }
+      }
+    }
+    this.exactDimensionUnit = unit;
+    this.exactDimensionValues.unit = unit;
+    if (this.dimensionsPanelEl) {
+      this.renderDimensionsPanelContents();
+      this.updateExactDimensionsPreviewFromState();
+    }
+  }
+
+  setExactDimensionAnchor(lngLat: [number, number]): void {
+    this.exactDimensionAnchor = [lngLat[0], lngLat[1]];
+    if (this.dimensionsPanelEl) {
+      this.updateExactDimensionsPreviewFromState();
+    }
+  }
+
+  getExactDimensionPreview(): Feature | null {
+    return this.exactDimensionPreviewFeature
+      ? structuredClone(this.exactDimensionPreviewFeature)
+      : null;
+  }
+
+  previewExactDimensions(
+    tool: ExactDimensionTool,
+    values: ExactDimensionValues,
+    anchor?: [number, number],
+  ): Feature | null {
+    const resolvedAnchor = anchor ?? this.resolveDimensionAnchor();
+    if (!resolvedAnchor) return null;
+    const feature = buildExactDimensionFeature(
+      tool,
+      resolvedAnchor,
+      { ...values, unit: values.unit ?? this.exactDimensionUnit },
+      { massingHeightProperty: this.options.massingHeightProperty },
+    );
+    if (!feature) {
+      this.clearExactDimensionsPreview();
+      return null;
+    }
+    this.exactDimensionPreviewFeature = feature;
+    this.renderExactDimensionsPreviewLayer(feature);
+    return structuredClone(feature);
+  }
+
+  clearExactDimensionsPreview(): void {
+    this.exactDimensionPreviewFeature = null;
+    if (!this.map || typeof this.map.getSource !== "function") return;
+    const srcId = `${CSS_PREFIX}-dimensions-preview`;
+    try {
+      const source = this.map.getSource(srcId) as GeoJSONSource | undefined;
+      if (source && typeof source.setData === "function") {
+        source.setData({ type: "FeatureCollection", features: [] });
+      }
+    } catch {
+      // Ignore if map style is unavailable
+    }
+  }
+
+  /**
+   * Validate, build, and commit an exact-dimension feature into Geoman and
+   * record it in HistoryManager so undo/redo behave identically to pointer edits.
+   */
+  applyExactDimensions(
+    tool: ExactDimensionTool,
+    values: ExactDimensionValues,
+    anchor?: [number, number],
+  ): ExactDimensionApplyResult {
+    const resolvedValues: ExactDimensionValues = {
+      ...values,
+      unit: values.unit ?? this.exactDimensionUnit,
+    };
+    if (this.isLayerLocked()) {
+      return {
+        success: false,
+        tool,
+        values: resolvedValues,
+        errors: { layer: "Active layer is locked" },
+      };
+    }
+    const validation = validateExactDimensions(tool, resolvedValues);
+    if (!validation.valid) {
+      return {
+        success: false,
+        tool,
+        values: resolvedValues,
+        errors: validation.errors,
+      };
+    }
+
+    const resolvedAnchor = anchor ?? this.resolveDimensionAnchor();
+    if (!resolvedAnchor) {
+      return {
+        success: false,
+        tool,
+        values: resolvedValues,
+        errors: { anchor: "No map anchor coordinate available" },
+      };
+    }
+
+    const feature = buildExactDimensionFeature(
+      tool,
+      resolvedAnchor,
+      resolvedValues,
+      { massingHeightProperty: this.options.massingHeightProperty },
+    );
+    if (!feature) {
+      return {
+        success: false,
+        tool,
+        values: resolvedValues,
+        errors: { geometry: "Could not build geometry from dimensions" },
+      };
+    }
+
+    if (this.activeLayerId !== "default") {
+      const activeLayer = this.editableLayerManager.getLayer(this.activeLayerId);
+      feature.properties = {
+        ...(feature.properties ?? {}),
+        __layer_id: this.activeLayerId,
+        __layer_kind: activeLayer?.kind ?? "vector",
+      };
+    }
+
+    let importedResult:
+      | GeomanFeatureData
+      | null
+      | Promise<GeomanFeatureData | null>
+      | undefined;
+    const context = this.getCommandContext();
+    if (context) {
+      const wasComposite = this.isPerformingCompositeOperation;
+      this.isPerformingCompositeOperation = true;
+      try {
+        importedResult = context.featuresApi.importGeoJsonFeature(feature);
+      } finally {
+        this.isPerformingCompositeOperation = wasComposite;
+      }
+      const cmd = new CreateFeatureCommand(feature, context);
+      if (importedResult) {
+        cmd.trackImported(importedResult);
+      }
+      this.recordHistoryCommand(cmd);
+    } else if (this.geoman) {
+      const wasComposite = this.isPerformingCompositeOperation;
+      this.isPerformingCompositeOperation = true;
+      try {
+        this.geoman.features.importGeoJsonFeature(feature);
+      } finally {
+        this.isPerformingCompositeOperation = wasComposite;
+      }
+      this.recordCreateOperation(feature);
+    } else {
+      this.recordCreateOperation(feature);
+    }
+
+    this.clearExactDimensionsPreview();
+    this.lastCreatedFeature = feature;
+    this.options.onFeatureCreate?.(feature);
+    this.emitEvent("gm:create", { feature });
+
+    const result: ExactDimensionApplyResult = {
+      success: true,
+      tool,
+      feature,
+      values: resolvedValues,
+    };
+    this.options.onExactDimensionApply?.(result);
+    this.emitEvent("gm:exactdimensionapply", result);
+    return result;
+  }
+
+  toggleDimensionsPanel(force?: boolean): void {
+    const shouldOpen =
+      force !== undefined ? force : !this.dimensionsPanelEl;
+    if (!shouldOpen) {
+      this.closeDimensionsPanel();
+      return;
+    }
+    if (!this.container) return;
+    if (!this.dimensionsPanelEl) {
+      const panel = document.createElement("div");
+      panel.className = `${CSS_PREFIX}-dimensions-panel`;
+      panel.setAttribute("role", "dialog");
+      panel.setAttribute("aria-label", "Exact dimensions");
+      panel.addEventListener("mousedown", (e) => e.stopPropagation());
+      panel.addEventListener("click", (e) => e.stopPropagation());
+      this.container.appendChild(panel);
+      this.dimensionsPanelEl = panel;
+    }
+    this.container
+      .querySelector<HTMLElement>('[data-helper="dimensions"]')
+      ?.classList.add(`${CSS_PREFIX}-tool-button--active`);
+
+    const tool = this.getActiveDimensionTool();
+    if (tool && Object.keys(this.exactDimensionValues).length === 0) {
+      this.exactDimensionValues = getDefaultDimensionValues(
+        tool,
+        this.exactDimensionUnit,
+      );
+    }
+    this.renderDimensionsPanelContents();
+    this.updateExactDimensionsPreviewFromState();
+  }
+
+  closeDimensionsPanel(): void {
+    if (this.dimensionsPanelEl) {
+      this.dimensionsPanelEl.remove();
+      this.dimensionsPanelEl = null;
+    }
+    this.clearExactDimensionsPreview();
+    this.container
+      ?.querySelector<HTMLElement>('[data-helper="dimensions"]')
+      ?.classList.remove(`${CSS_PREFIX}-tool-button--active`);
+  }
+
+  private getActiveDimensionTool(): ExactDimensionTool | null {
+    return isExactDimensionTool(this.state.activeDrawMode)
+      ? this.state.activeDrawMode
+      : null;
+  }
+
+  private resolveDimensionAnchor(): [number, number] | null {
+    if (this.exactDimensionAnchor) return this.exactDimensionAnchor;
+    if (this.map && typeof this.map.getCenter === "function") {
+      const center = this.map.getCenter();
+      return [center.lng, center.lat];
+    }
+    return [0, 0];
+  }
+
+  private renderDimensionsPanelContents(): void {
+    const panel = this.dimensionsPanelEl;
+    if (!panel) return;
+    panel.innerHTML = "";
+
+    const header = document.createElement("div");
+    header.className = `${CSS_PREFIX}-dimensions-header`;
+    const tool = this.getActiveDimensionTool();
+    const title = document.createElement("span");
+    title.textContent = tool
+      ? `Exact Dimensions: ${this.getModeLabel(tool)}`
+      : "Exact Dimensions";
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = `${CSS_PREFIX}-dimensions-close`;
+    closeBtn.setAttribute("aria-label", "Close exact dimensions");
+    closeBtn.textContent = "×";
+    closeBtn.addEventListener("click", () => this.closeDimensionsPanel());
+    header.appendChild(title);
+    header.appendChild(closeBtn);
+    panel.appendChild(header);
+
+    if (!tool) {
+      const hint = document.createElement("div");
+      hint.className = `${CSS_PREFIX}-dimensions-hint`;
+      hint.textContent =
+        "Select Circle, Rectangle, Ellipse, Line, Polygon, or Massing to enter exact dimensions.";
+      panel.appendChild(hint);
+      return;
+    }
+
+    // Unit selector
+    const unitRow = document.createElement("div");
+    unitRow.className = `${CSS_PREFIX}-dimensions-row`;
+    const unitLabel = document.createElement("label");
+    unitLabel.textContent = "Unit";
+    const unitSelect = document.createElement("select");
+    unitSelect.className = `${CSS_PREFIX}-dimensions-select`;
+    unitSelect.dataset.dimensionUnit = "true";
+    for (const u of ["m", "km", "ft", "mi"] as DistanceUnit[]) {
+      const opt = document.createElement("option");
+      opt.value = u;
+      opt.textContent = u;
+      opt.selected = u === this.exactDimensionUnit;
+      unitSelect.appendChild(opt);
+    }
+    unitSelect.addEventListener("change", () => {
+      this.setExactDimensionUnit(unitSelect.value as DistanceUnit);
+    });
+    unitRow.appendChild(unitLabel);
+    unitRow.appendChild(unitSelect);
+    panel.appendChild(unitRow);
+
+    const errorEl = document.createElement("div");
+    errorEl.className = `${CSS_PREFIX}-dimensions-error`;
+    errorEl.style.display = "none";
+
+    const applyBtn = document.createElement("button");
+    applyBtn.type = "button";
+    applyBtn.className = `${CSS_PREFIX}-dimensions-apply`;
+    applyBtn.dataset.dimensionApply = "true";
+    applyBtn.textContent = "Apply";
+
+    const syncValidationAndPreview = (): void => {
+      const check = validateExactDimensions(tool, {
+        ...this.exactDimensionValues,
+        unit: this.exactDimensionUnit,
+      });
+      applyBtn.disabled = !check.valid || this.isLayerLocked();
+      if (!check.valid) {
+        errorEl.textContent = Object.values(check.errors)[0] ?? "Invalid input";
+        errorEl.style.display = "block";
+        this.clearExactDimensionsPreview();
+      } else {
+        errorEl.textContent = "";
+        errorEl.style.display = "none";
+        this.updateExactDimensionsPreviewFromState();
+      }
+      panel
+        .querySelectorAll<HTMLInputElement>("input[data-dimension-field]")
+        .forEach((inp) => {
+          const key = inp.dataset.dimensionField!;
+          inp.classList.toggle(
+            `${CSS_PREFIX}-dimensions-input--invalid`,
+            Boolean(check.errors[key]),
+          );
+        });
+    };
+
+    for (const field of DIMENSION_TOOL_FIELDS[tool]) {
+      const row = document.createElement("div");
+      row.className = `${CSS_PREFIX}-dimensions-row`;
+      const label = document.createElement("label");
+      label.textContent = field.isDistance
+        ? `${field.label} (${this.exactDimensionUnit})`
+        : field.label;
+      const input = document.createElement("input");
+      input.type = "number";
+      input.className = `${CSS_PREFIX}-dimensions-input`;
+      input.dataset.dimensionField = field.key;
+      if (field.step !== undefined) input.step = String(field.step);
+      if (field.min !== undefined) input.min = String(field.min);
+      if (field.max !== undefined) input.max = String(field.max);
+      const currentVal = this.exactDimensionValues[field.key];
+      input.value =
+        currentVal !== undefined && Number.isFinite(currentVal)
+          ? String(currentVal)
+          : String(field.defaultValue);
+
+      input.addEventListener("input", () => {
+        const parsed = input.value.trim() === "" ? Number.NaN : Number(input.value);
+        this.exactDimensionValues[field.key] = parsed;
+        syncValidationAndPreview();
+      });
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          if (!applyBtn.disabled) {
+            this.applyExactDimensions(tool, {
+              ...this.exactDimensionValues,
+              unit: this.exactDimensionUnit,
+            });
+          }
+        }
+      });
+
+      row.appendChild(label);
+      row.appendChild(input);
+      panel.appendChild(row);
+    }
+
+    panel.appendChild(errorEl);
+
+    const actions = document.createElement("div");
+    actions.className = `${CSS_PREFIX}-dimensions-actions`;
+    applyBtn.addEventListener("click", () => {
+      this.applyExactDimensions(tool, {
+        ...this.exactDimensionValues,
+        unit: this.exactDimensionUnit,
+      });
+    });
+
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = `${CSS_PREFIX}-dimensions-clear`;
+    clearBtn.textContent = "Clear";
+    clearBtn.addEventListener("click", () => {
+      this.clearExactDimensionsPreview();
+    });
+
+    actions.appendChild(applyBtn);
+    actions.appendChild(clearBtn);
+    panel.appendChild(actions);
+
+    syncValidationAndPreview();
+  }
+
+  private updateExactDimensionsPreviewFromState(): void {
+    const tool = this.getActiveDimensionTool();
+    if (!tool) {
+      this.clearExactDimensionsPreview();
+      return;
+    }
+    this.previewExactDimensions(tool, {
+      ...this.exactDimensionValues,
+      unit: this.exactDimensionUnit,
+    });
+  }
+
+  private renderExactDimensionsPreviewLayer(feature: Feature): void {
+    if (!this.map || typeof this.map.getSource !== "function") return;
+    const srcId = `${CSS_PREFIX}-dimensions-preview`;
+    const fillId = `${CSS_PREFIX}-dimensions-preview-fill`;
+    const lineId = `${CSS_PREFIX}-dimensions-preview-line`;
+    const fc: FeatureCollection = { type: "FeatureCollection", features: [feature] };
+
+    try {
+      const existing = this.map.getSource(srcId) as GeoJSONSource | undefined;
+      if (existing && typeof existing.setData === "function") {
+        existing.setData(fc);
+        return;
+      }
+      if (typeof this.map.addSource === "function") {
+        this.map.addSource(srcId, { type: "geojson", data: fc });
+      }
+      if (typeof this.map.addLayer === "function") {
+        if (!this.map.getLayer(fillId)) {
+          this.map.addLayer({
+            id: fillId,
+            type: "fill",
+            source: srcId,
+            filter: ["==", "$type", "Polygon"],
+            paint: {
+              "fill-color": "#2563eb",
+              "fill-opacity": 0.16,
+            },
+          });
+        }
+        if (!this.map.getLayer(lineId)) {
+          this.map.addLayer({
+            id: lineId,
+            type: "line",
+            source: srcId,
+            paint: {
+              "line-color": "#2563eb",
+              "line-width": 2.5,
+              "line-dasharray": [3, 2],
+            },
+          });
+        }
+      }
+    } catch {
+      // Ignore when map style is not loaded yet
+    }
+  }
+
+  private setupDimensionsPointerSync(): void {
+    if (!this.map || typeof this.map.on !== "function") return;
+    this.boundDimensionsClick = (e: MapMouseEvent) => {
+      if (!this.dimensionsPanelEl) return;
+      const tool = this.getActiveDimensionTool();
+      if (!tool) return;
+      this.exactDimensionAnchor = [e.lngLat.lng, e.lngLat.lat];
+      this.updateExactDimensionsPreviewFromState();
+    };
+    this.boundDimensionsMove = (e: MapMouseEvent) => {
+      if (!this.dimensionsPanelEl || !this.exactDimensionAnchor) return;
+      const tool = this.getActiveDimensionTool();
+      if (!tool) return;
+      // Only sync pointer dimensions when user is not actively typing in a panel field
+      if (
+        document.activeElement &&
+        this.dimensionsPanelEl.contains(document.activeElement)
+      ) {
+        return;
+      }
+      const synced = deriveDimensionsFromPointer(
+        tool,
+        this.exactDimensionAnchor,
+        [e.lngLat.lng, e.lngLat.lat],
+        this.exactDimensionUnit,
+        this.exactDimensionValues,
+      );
+      this.exactDimensionValues = synced;
+      this.syncDimensionsPanelInputValues();
+      this.previewExactDimensions(tool, synced, this.exactDimensionAnchor);
+    };
+    this.map.on("click", this.boundDimensionsClick);
+    this.map.on("mousemove", this.boundDimensionsMove);
+  }
+
+  private removeDimensionsPointerSync(): void {
+    if (this.map && typeof this.map.off === "function") {
+      if (this.boundDimensionsClick) {
+        this.map.off("click", this.boundDimensionsClick);
+      }
+      if (this.boundDimensionsMove) {
+        this.map.off("mousemove", this.boundDimensionsMove);
+      }
+    }
+    this.boundDimensionsClick = null;
+    this.boundDimensionsMove = null;
+  }
+
+  private syncDimensionsPanelInputValues(): void {
+    if (!this.dimensionsPanelEl) return;
+    const inputs = this.dimensionsPanelEl.querySelectorAll<HTMLInputElement>(
+      "input[data-dimension-field]",
+    );
+    inputs.forEach((inp) => {
+      const key = inp.dataset.dimensionField as keyof Omit<
+        ExactDimensionValues,
+        "unit"
+      >;
+      const val = this.exactDimensionValues[key];
+      if (typeof val === "number" && Number.isFinite(val)) {
+        inp.value = String(val);
+      }
+    });
   }
 
   private applyGeomanSnappingMode(): void {
