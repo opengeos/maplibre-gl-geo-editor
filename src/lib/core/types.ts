@@ -145,6 +145,14 @@ export interface GeoEditorOptions {
   showDimensionsButton?: boolean;
   /** Callback fired when exact numeric dimensions are applied */
   onExactDimensionApply?: (result: ExactDimensionApplyResult) => void;
+  /** Enable optional collision-avoidance mode for map labels (default: false) */
+  labelCollisionAvoidance?: boolean;
+  /** Configuration options for label collision handling */
+  labelCollisionOptions?: Omit<LabelCollisionOptions, "enabled">;
+  /** Show the label collision avoidance toggle button in the toolbar (default: true) */
+  showLabelCollisionButton?: boolean;
+  /** Callback fired when label collision layout updates */
+  onLabelLayoutChange?: (result: LabelPlacementResult) => void;
   /** Expose Geoman's selected snap target (opt-in, tested with Geoman Free 0.9.1 and 0.10.10). */
   snapEventsEnabled?: boolean;
   /** Called for each resolved snap preview; this does not mean a vertex was committed. */
@@ -273,6 +281,8 @@ export type GeoEditorOptionsRequired = Required<
     | "snapTargets"
     | "onSnapTargetsChange"
     | "onExactDimensionApply"
+    | "labelCollisionOptions"
+    | "onLabelLayoutChange"
   >
 > & {
   attributeSchema: AttributeSchema | undefined;
@@ -295,6 +305,8 @@ export type GeoEditorOptionsRequired = Required<
   onExactDimensionApply:
     | ((result: ExactDimensionApplyResult) => void)
     | undefined;
+  labelCollisionOptions: Omit<LabelCollisionOptions, "enabled"> | undefined;
+  onLabelLayoutChange: ((result: LabelPlacementResult) => void) | undefined;
 };
 
 // ============================================================================
@@ -549,6 +561,7 @@ export interface GeoEditorEventMap {
   "gm:snaptargetschange": { targets: SnapTargetConfig; tolerance: number };
   "gm:snapfeedback": SnapMatch | null;
   "gm:exactdimensionapply": ExactDimensionApplyResult;
+  "gm:labellayoutchange": LabelPlacementResult;
 }
 
 export type GeoEditorEventType = keyof GeoEditorEventMap;
@@ -927,4 +940,46 @@ export interface ExactDimensionApplyResult {
   feature?: Feature;
   values: ExactDimensionValues;
   errors?: Record<string, string>;
+}
+
+// ============================================================================
+// Label Collision Avoidance Types (Issue #81)
+// ============================================================================
+
+export type LabelPlacementStatus = "placed" | "moved" | "hidden" | "manual";
+
+export interface LabelCollisionOptions {
+  enabled?: boolean;
+  /** Feature property names checked for label text (default: ['text', 'label', '__gm_text']) */
+  labelProperties?: string[];
+  /** Minimum pixel padding between label boxes (default: 4) */
+  padding?: number;
+  /** Number of radial offset rings searched before hiding a colliding label (default: 2) */
+  maxOffsetRings?: number;
+}
+
+export interface LabelPlacement {
+  featureId: string;
+  /** Preserved underlying label text (never truncated or altered) */
+  text: string;
+  priority: number;
+  /** Original untouched source geometry anchor */
+  anchorCoordinate: [number, number];
+  anchorPoint: { x: number; y: number };
+  placedPoint: { x: number; y: number };
+  offset: [number, number];
+  width: number;
+  height: number;
+  status: LabelPlacementStatus;
+  manual: boolean;
+  visible: boolean;
+}
+
+export interface LabelPlacementResult {
+  enabled: boolean;
+  placements: LabelPlacement[];
+  placedCount: number;
+  movedCount: number;
+  hiddenCount: number;
+  manualCount: number;
 }

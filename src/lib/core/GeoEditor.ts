@@ -55,7 +55,9 @@ import type {
   ExactDimensionTool,
   ExactDimensionValues,
   ExactDimensionApplyResult,
+  LabelPlacementResult,
 } from "./types";
+import { computeLabelPlacements } from "./labelCollision";
 import {
   DIMENSION_TOOL_FIELDS,
   buildExactDimensionFeature,
@@ -213,6 +215,13 @@ export class GeoEditor implements IControl {
   private dimensionsPanelEl: HTMLDivElement | null = null;
   private boundDimensionsClick: ((e: MapMouseEvent) => void) | null = null;
   private boundDimensionsMove: ((e: MapMouseEvent) => void) | null = null;
+
+  // Optional label collision avoidance state (Issue #81)
+  private labelCollisionEnabled: boolean = false;
+  private manualLabelOffsets = new Map<string, [number, number]>();
+  private lastLabelLayout: LabelPlacementResult | null = null;
+  private labelOverlayEl: HTMLDivElement | null = null;
+  private boundLabelMapMove: (() => void) | null = null;
   // The snapping helper change Geoman is still running, and whether snapping
   // was re-applied while it ran (see applyGeomanSnappingMode).
   private snappingModeChange: Promise<void> | null = null;
@@ -331,6 +340,7 @@ export class GeoEditor implements IControl {
     this.hasCustomSnapConfig =
       options.snapTargets !== undefined || options.snapTolerance !== undefined;
     this.exactDimensionUnit = this.options.exactDimensionUnit || "m";
+    this.labelCollisionEnabled = Boolean(this.options.labelCollisionAvoidance);
     this.topologyEnabled = this.options.topologyEnabled;
 
     // Initialize vector layer targets for cross-layer copy/cut/paste/move
@@ -437,6 +447,7 @@ export class GeoEditor implements IControl {
     this.setupContextMenuHandler();
     this.setupSnapFeedbackHandler();
     this.setupDimensionsPointerSync();
+    this.setupLabelCollisionHandler();
 
     // Setup styledata listener to modify Geoman's vertex markers when layers change
     this.setupVertexMarkerStyleListener();
@@ -469,6 +480,7 @@ export class GeoEditor implements IControl {
     this.removeDimensionsPointerSync();
     this.closeDimensionsPanel();
     this.clearExactDimensionsPreview();
+    this.removeLabelCollisionHandler();
     this.unsubscribeHistoryAdapter?.();
     this.unsubscribeHistoryAdapter = null;
     this.removeKeyboardShortcuts();
@@ -5593,6 +5605,29 @@ export class GeoEditor implements IControl {
       buttons.appendChild(dimBtn);
     }
 
+    if (this.options.showLabelCollisionButton) {
+      const labelBtn = document.createElement("button");
+      labelBtn.className = `${CSS_PREFIX}-tool-button`;
+      labelBtn.dataset.helper = "label-collision";
+      labelBtn.setAttribute("aria-label", "Toggle label collision avoidance");
+      labelBtn.setAttribute(
+        "aria-pressed",
+        this.labelCollisionEnabled ? "true" : "false",
+      );
+      labelBtn.title = "Toggle label collision avoidance";
+      labelBtn.classList.toggle(
+        `${CSS_PREFIX}-tool-button--active`,
+        this.labelCollisionEnabled,
+      );
+      labelBtn.innerHTML =
+        '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M17.63 5.84C17.27 5.33 16.67 5 16 5L5 5.01C3.9 5.01 3 5.9 3 7v10c0 1.1.9 1.99 2 1.99L16 19c.67 0 1.27-.33 1.63-.84L22 12l-4.37-6.16zM16 17H5V7h11l3.55 5L16 17z" fill="currentColor"/></svg>';
+      labelBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.toggleLabelCollisionAvoidance();
+      });
+      buttons.appendChild(labelBtn);
+    }
+
     group.appendChild(buttons);
     return group;
   }
@@ -6978,6 +7013,238 @@ export class GeoEditor implements IControl {
     });
   }
 
+  // ============================================================================
+  // Optional Label Collision Avoidance (Issue #81)
+  // ============================================================================
+
+  isLabelCollisionAvoidanceEnabled(): boolean {
+    return this.labelCollisionEnabled;
+  }
+
+  setLabelCollisionAvoidance(enabled: boolean): LabelPlacementResult {
+    this.labelCollisionEnabled = enabled;
+    const btn = this.container?.querySelector<HTMLButtonElement>(
+      '[data-helper="label-collision"]',
+    );
+    if (btn) {
+      btn.setAttribute("aria-pressed", enabled ? "true" : "false");
+      btn.classList.toggle(`${CSS_PREFIX}-tool-button--active`, enabled);
+    }
+    return this.refreshLabelLayout();
+  }
+
+  toggleLabelCollisionAvoidance(): boolean {
+    const next = !this.labelCollisionEnabled;
+    this.setLabelCollisionAvoidance(next);
+    return next;
+  }
+
+  getLabelPlacements(): LabelPlacementResult {
+    if (!this.lastLabelLayout) {
+      return this.refreshLabelLayout();
+    }
+    return structuredClone(this.lastLabelLayout);
+  }
+
+  /**
+   * Manually position a label by pixel offset from its feature anchor.
+   * Never modifies the underlying feature geometry.
+   */
+  setLabelManualOffset(
+    featureId: string,
+    offset: [number, number],
+  ): LabelPlacementResult {
+    this.manualLabelOffsets.set(String(featureId), [offset[0], offset[1]]);
+    return this.refreshLabelLayout();
+  }
+
+  /**
+   * Return a manually placed label to automatic placement.
+   */
+  clearLabelManualOffset(featureId: string): LabelPlacementResult {
+    this.manualLabelOffsets.delete(String(featureId));
+    return this.refreshLabelLayout();
+  }
+
+  /**
+   * Recompute deterministic label placements and update the overlay indicators.
+   */
+  refreshLabelLayout(): LabelPlacementResult {
+    const features = this.getFeatures().features;
+    const project = (lngLat: [number, number]) => {
+      if (this.map && typeof this.map.project === "function") {
+        const pt = this.map.project(lngLat);
+        return { x: pt.x, y: pt.y };
+      }
+      return { x: lngLat[0], y: lngLat[1] };
+    };
+    const result = computeLabelPlacements(
+      features,
+      project,
+      {
+        ...(this.options.labelCollisionOptions ?? {}),
+        enabled: this.labelCollisionEnabled,
+      },
+      this.manualLabelOffsets,
+    );
+    this.lastLabelLayout = result;
+    this.renderLabelCollisionOverlay(result);
+    this.options.onLabelLayoutChange?.(structuredClone(result));
+    if (this.map && typeof this.map.getContainer === "function") {
+      this.emitEvent("gm:labellayoutchange", structuredClone(result));
+    }
+    return structuredClone(result);
+  }
+
+  private setupLabelCollisionHandler(): void {
+    if (!this.map || typeof this.map.on !== "function") return;
+    this.boundLabelMapMove = () => {
+      if (this.labelCollisionEnabled || this.manualLabelOffsets.size > 0) {
+        this.refreshLabelLayout();
+      }
+    };
+    this.map.on("move", this.boundLabelMapMove);
+    this.map.on("zoom", this.boundLabelMapMove);
+    if (this.labelCollisionEnabled) {
+      this.refreshLabelLayout();
+    }
+  }
+
+  private removeLabelCollisionHandler(): void {
+    if (this.map && typeof this.map.off === "function" && this.boundLabelMapMove) {
+      this.map.off("move", this.boundLabelMapMove);
+      this.map.off("zoom", this.boundLabelMapMove);
+    }
+    this.boundLabelMapMove = null;
+    if (this.labelOverlayEl) {
+      this.labelOverlayEl.remove();
+      this.labelOverlayEl = null;
+    }
+  }
+
+  private renderLabelCollisionOverlay(result: LabelPlacementResult): void {
+    const mapContainer = this.map?.getContainer?.();
+    if (!mapContainer) return;
+
+    const shouldShow =
+      (result.enabled || result.manualCount > 0) &&
+      result.placements.length > 0;
+    if (!shouldShow) {
+      if (this.labelOverlayEl) {
+        this.labelOverlayEl.innerHTML = "";
+        this.labelOverlayEl.style.display = "none";
+      }
+      return;
+    }
+
+    if (!this.labelOverlayEl) {
+      const overlay = document.createElement("div");
+      overlay.className = `${CSS_PREFIX}-label-layer`;
+      mapContainer.appendChild(overlay);
+      this.labelOverlayEl = overlay;
+    }
+
+    const overlay = this.labelOverlayEl;
+    overlay.style.display = "block";
+    overlay.innerHTML = "";
+
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("class", `${CSS_PREFIX}-label-leaders`);
+    overlay.appendChild(svg);
+
+    for (const p of result.placements) {
+      if (p.status === "hidden") {
+        const indicator = document.createElement("div");
+        indicator.className = `${CSS_PREFIX}-label-hidden-indicator`;
+        indicator.dataset.featureId = p.featureId;
+        indicator.dataset.labelStatus = "hidden";
+        indicator.dataset.labelText = p.text;
+        indicator.style.left = `${p.anchorPoint.x}px`;
+        indicator.style.top = `${p.anchorPoint.y}px`;
+        indicator.title = `Label hidden due to collision: ${p.text}`;
+        indicator.textContent = "+";
+        overlay.appendChild(indicator);
+        continue;
+      }
+
+      if (p.status === "moved" || p.status === "manual") {
+        const line = document.createElementNS(svgNS, "line");
+        line.setAttribute("x1", String(p.anchorPoint.x));
+        line.setAttribute("y1", String(p.anchorPoint.y));
+        line.setAttribute("x2", String(p.placedPoint.x));
+        line.setAttribute("y2", String(p.placedPoint.y));
+        line.setAttribute(
+          "stroke",
+          p.status === "manual" ? "#059669" : "#2563eb",
+        );
+        line.setAttribute("stroke-width", "1.5");
+        line.setAttribute("stroke-dasharray", "3 2");
+        svg.appendChild(line);
+      }
+
+      const el = document.createElement("div");
+      el.className = `${CSS_PREFIX}-label-item ${CSS_PREFIX}-label-item--${p.status}`;
+      el.dataset.featureId = p.featureId;
+      el.dataset.labelStatus = p.status;
+      el.style.left = `${p.placedPoint.x}px`;
+      el.style.top = `${p.placedPoint.y}px`;
+      if (p.status === "moved") {
+        el.title = `Moved to avoid collision (drag to place manually): ${p.text}`;
+      } else if (p.status === "manual") {
+        el.title = `Manual label placement (double-click to reset): ${p.text}`;
+      } else {
+        el.title = `Drag to place label manually: ${p.text}`;
+      }
+
+      if (p.status === "moved" || p.status === "manual") {
+        const dot = document.createElement("span");
+        dot.className = `${CSS_PREFIX}-label-status-dot`;
+        el.appendChild(dot);
+      }
+
+      const textSpan = document.createElement("span");
+      textSpan.textContent = p.text;
+      el.appendChild(textSpan);
+
+      // Drag to manually reposition label without changing source geometry
+      el.addEventListener("mousedown", (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const baseOffset: [number, number] = [p.offset[0], p.offset[1]];
+        const onMove = (moveEvt: MouseEvent) => {
+          const dx = moveEvt.clientX - startX;
+          const dy = moveEvt.clientY - startY;
+          el.style.left = `${p.anchorPoint.x + baseOffset[0] + dx}px`;
+          el.style.top = `${p.anchorPoint.y + baseOffset[1] + dy}px`;
+        };
+        const onUp = (upEvt: MouseEvent) => {
+          window.removeEventListener("mousemove", onMove);
+          window.removeEventListener("mouseup", onUp);
+          const dx = upEvt.clientX - startX;
+          const dy = upEvt.clientY - startY;
+          if (Math.hypot(dx, dy) >= 2) {
+            this.setLabelManualOffset(p.featureId, [
+              baseOffset[0] + dx,
+              baseOffset[1] + dy,
+            ]);
+          }
+        };
+        window.addEventListener("mousemove", onMove);
+        window.addEventListener("mouseup", onUp);
+      });
+
+      el.addEventListener("dblclick", (e) => {
+        e.stopPropagation();
+        this.clearLabelManualOffset(p.featureId);
+      });
+
+      overlay.appendChild(el);
+    }
+  }
+
   private applyGeomanSnappingMode(): void {
     if (!this.geoman) {
       return;
@@ -7850,6 +8117,9 @@ export class GeoEditor implements IControl {
         this.logSelectedFeatureCollection("created", createdFeature);
         // Record create operation in history
         this.recordCreateOperation(createdFeature);
+        if (this.labelCollisionEnabled) {
+          this.refreshLabelLayout();
+        }
 
         // Show attribute panel for newly created feature
         if (this.options.enableAttributeEditing) {
@@ -7909,6 +8179,9 @@ export class GeoEditor implements IControl {
         eventAction === "feature_edit_end"
       ) {
         this.refreshSelectionFromGeoman();
+        if (this.labelCollisionEnabled) {
+          this.refreshLabelLayout();
+        }
       }
 
       // Handle feature removed
@@ -7926,6 +8199,9 @@ export class GeoEditor implements IControl {
         this.logSelectedFeatureCollection("deleted", eventFeature);
         // Record delete operation in history
         this.recordDeleteOperation(eventFeature);
+        if (this.labelCollisionEnabled) {
+          this.refreshLabelLayout();
+        }
       }
 
       // Handle mode changes
@@ -8148,6 +8424,9 @@ export class GeoEditor implements IControl {
           this.isExecutingExternalHistory = false;
         }
         this.refreshSelectionFromGeoman();
+        if (this.labelCollisionEnabled) {
+          this.refreshLabelLayout();
+        }
       },
       undo: () => {
         this.isExecutingExternalHistory = true;
@@ -8157,6 +8436,9 @@ export class GeoEditor implements IControl {
           this.isExecutingExternalHistory = false;
         }
         this.refreshSelectionFromGeoman();
+        if (this.labelCollisionEnabled) {
+          this.refreshLabelLayout();
+        }
       },
     };
   }

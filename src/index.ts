@@ -73,6 +73,11 @@ export type {
   ExactDimensionValues,
   ExactDimensionValidationResult,
   ExactDimensionApplyResult,
+  // Label collision handling types
+  LabelPlacementStatus,
+  LabelCollisionOptions,
+  LabelPlacement,
+  LabelPlacementResult,
 } from "./lib/core/types";
 
 // Feature exports
