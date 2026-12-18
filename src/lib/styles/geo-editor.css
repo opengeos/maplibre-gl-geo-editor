@@ -1150,3 +1150,152 @@
 .geo-editor-help-reset-btn:hover {
   background: #f0f0f0;
 }
+
+/* ============================================================================
+   Selectable Snap Targets Panel & Live Visual Snap Feedback
+   ============================================================================ */
+
+.geo-editor-snap-panel {
+  position: absolute;
+  top: 0;
+  left: calc(100% + 8px);
+  z-index: 1002;
+  width: 210px;
+  background: #fff;
+  border: 1px solid #d0d7de;
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+  padding: 10px 12px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 12px;
+  color: #222;
+}
+
+.geo-editor-snap-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 600;
+  font-size: 12px;
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid #eee;
+}
+
+.geo-editor-snap-panel-close {
+  background: none;
+  border: none;
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+  color: #666;
+  padding: 0 2px;
+}
+
+.geo-editor-snap-target-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  cursor: pointer;
+  user-select: none;
+}
+
+.geo-editor-snap-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.geo-editor-snap-swatch--vertex { background: #16a34a; }
+.geo-editor-snap-swatch--edge { background: #0284c7; border-radius: 50%; }
+.geo-editor-snap-swatch--midpoint { background: #2563eb; transform: rotate(45deg); }
+.geo-editor-snap-swatch--intersection { background: #d97706; }
+.geo-editor-snap-swatch--center { background: #9333ea; border-radius: 50%; }
+
+.geo-editor-snap-tolerance-row {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid #eee;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.geo-editor-snap-tolerance-input {
+  width: 60px;
+  padding: 2px 6px;
+  border: 1px solid #d0d7de;
+  border-radius: 4px;
+  font-size: 12px;
+}
+
+.geo-editor-snap-feedback {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  z-index: 999;
+  transform: translate(-50%, -50%);
+  display: none;
+  align-items: center;
+  gap: 6px;
+}
+
+.geo-editor-snap-feedback--visible {
+  display: flex;
+}
+
+.geo-editor-snap-marker {
+  width: 14px;
+  height: 14px;
+  border: 2.5px solid #16a34a;
+  background: rgba(255, 255, 255, 0.9);
+  box-shadow: 0 0 0 1.5px rgba(0, 0, 0, 0.25);
+  box-sizing: border-box;
+}
+
+.geo-editor-snap-feedback--vertex .geo-editor-snap-marker {
+  border-color: #16a34a;
+  border-radius: 2px;
+}
+
+.geo-editor-snap-feedback--edge .geo-editor-snap-marker {
+  border-color: #0284c7;
+  border-radius: 50%;
+}
+
+.geo-editor-snap-feedback--midpoint .geo-editor-snap-marker {
+  border-color: #2563eb;
+  transform: rotate(45deg);
+  border-radius: 2px;
+}
+
+.geo-editor-snap-feedback--intersection .geo-editor-snap-marker {
+  border-color: #d97706;
+  border-radius: 50%;
+}
+
+.geo-editor-snap-feedback--center .geo-editor-snap-marker {
+  border-color: #9333ea;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 2px #9333ea, 0 0 0 1.5px rgba(0, 0, 0, 0.25);
+}
+
+.geo-editor-snap-badge {
+  position: absolute;
+  left: 16px;
+  top: -10px;
+  white-space: nowrap;
+  background: rgba(17, 24, 39, 0.92);
+  color: #fff;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 4px;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+}

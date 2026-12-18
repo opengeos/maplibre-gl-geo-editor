@@ -48,7 +48,18 @@ import type {
   EditableLayerStyle,
   LayerSaveResult,
   LayerLockChangeEvent,
+  SnapTargetType,
+  SnapTargetConfig,
+  SnapMatch,
 } from "./types";
+import {
+  DEFAULT_SNAP_TARGETS,
+  SNAP_TARGET_LABELS,
+  findBestSnapTarget,
+  attachSelectableSnapTargets,
+  applySnapHelperTolerance,
+  type SnapHelperLike,
+} from "./snapTargets";
 import {
   EditableLayerManager,
   GEOMETRY_MUTATING_EDIT_MODES,
@@ -169,6 +180,16 @@ export class GeoEditor implements IControl {
 
   // Snapping state (independent of other modes)
   private snappingEnabled: boolean = false;
+  private snapTargets: SnapTargetConfig = { ...DEFAULT_SNAP_TARGETS };
+  private snapTolerance: number = 15;
+  private hasCustomSnapConfig: boolean = false;
+  private detachSelectableSnap: (() => void) | null = null;
+  private patchedSelectableSnapHelper: unknown = null;
+  private currentSnapMatch: SnapMatch | null = null;
+  private snapFeedbackEl: HTMLDivElement | null = null;
+  private snapTargetsPanelEl: HTMLDivElement | null = null;
+  private boundSnapPreviewMove: ((e: MapMouseEvent) => void) | null = null;
+  private boundSnapPreviewLeave: (() => void) | null = null;
   // The snapping helper change Geoman is still running, and whether snapping
   // was re-applied while it ran (see applyGeomanSnappingMode).
   private snappingModeChange: Promise<void> | null = null;
@@ -276,6 +297,16 @@ export class GeoEditor implements IControl {
 
     // Initialize snapping from options
     this.snappingEnabled = this.options.snappingEnabled;
+    this.snapTargets = {
+      ...DEFAULT_SNAP_TARGETS,
+      ...(options.snapTargets ?? {}),
+    };
+    this.snapTolerance =
+      typeof options.snapTolerance === "number" && options.snapTolerance > 0
+        ? options.snapTolerance
+        : this.options.snapTolerance;
+    this.hasCustomSnapConfig =
+      options.snapTargets !== undefined || options.snapTolerance !== undefined;
     this.topologyEnabled = this.options.topologyEnabled;
 
     // Initialize vector layer targets for cross-layer copy/cut/paste/move
@@ -380,6 +411,7 @@ export class GeoEditor implements IControl {
     this.setupEditBaselineHandler();
     this.setupDrawFinishHandlers();
     this.setupContextMenuHandler();
+    this.setupSnapFeedbackHandler();
 
     // Setup styledata listener to modify Geoman's vertex markers when layers change
     this.setupVertexMarkerStyleListener();
@@ -406,6 +438,9 @@ export class GeoEditor implements IControl {
   onRemove(): void {
     this.snapObserverRemoved = true;
     this.clearSnapObserver();
+    this.clearSelectableSnapPatch();
+    this.removeSnapFeedbackHandler();
+    this.closeSnapTargetsPanel();
     this.unsubscribeHistoryAdapter?.();
     this.unsubscribeHistoryAdapter = null;
     this.removeKeyboardShortcuts();
@@ -1695,6 +1730,7 @@ export class GeoEditor implements IControl {
       } else if (this.geoman) {
         this.geoman.enableDraw(mode === "massing" ? "polygon" : mode);
         enhanceLineAndPolygonDrawing(this.geoman);
+        this.syncSelectableSnapPatch();
         // Apply semi-transparent vertex marker styles after a short delay
         // to allow Geoman to create its drawing layers
         setTimeout(() => this.applyVertexMarkerStyles(), 50);
@@ -1930,6 +1966,10 @@ export class GeoEditor implements IControl {
 
     this.state.activeDrawMode = null;
     this.state.activeEditMode = null;
+    this.updateSnapFeedback(null);
+    if (!this.hasCustomSnapConfig) {
+      this.clearSelectableSnapPatch();
+    }
     this.state.isDrawing = false;
     this.state.isEditing = false;
     this.updateToolbarState();
@@ -5440,6 +5480,22 @@ export class GeoEditor implements IControl {
 
     buttons.appendChild(snappingBtn);
 
+    if (this.options.showSnapSettings) {
+      const snapTargetsBtn = document.createElement("button");
+      snapTargetsBtn.className = `${CSS_PREFIX}-tool-button`;
+      snapTargetsBtn.dataset.helper = "snap-targets";
+      snapTargetsBtn.setAttribute("aria-label", "Snap targets settings");
+      snapTargetsBtn.title =
+        "Snap targets (vertices, edges, midpoints, intersections, centers)";
+      snapTargetsBtn.innerHTML =
+        '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M12 2v3m0 14v3M2 12h3m14 0h3M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10zm0 3a2 2 0 1 1 0 4 2 2 0 0 1 0-4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
+      snapTargetsBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.toggleSnapTargetsPanel();
+      });
+      buttons.appendChild(snapTargetsBtn);
+    }
+
     if (this.options.helperModes.includes("topology")) {
       const topologyBtn = document.createElement("button");
       topologyBtn.className = `${CSS_PREFIX}-tool-button`;
@@ -5906,10 +5962,426 @@ export class GeoEditor implements IControl {
   private applySnappingState(): void {
     // Snapping off means no snap target can be produced, so stop observing the
     // helper entirely rather than only dropping the current target.
-    if (!this.snappingEnabled) this.clearSnapObserver();
+    if (!this.snappingEnabled) {
+      this.clearSnapObserver();
+      this.clearSelectableSnapPatch();
+      this.updateSnapFeedback(null);
+    }
     this.applyGeomanSnappingMode();
     // Enabling snapping is what creates the helper, so attach after the toggle.
-    if (this.snappingEnabled) this.refreshSnapObserver();
+    if (this.snappingEnabled) {
+      this.refreshSnapObserver();
+      if (this.state.isDrawing || this.hasCustomSnapConfig) {
+        this.syncSelectableSnapPatch();
+      }
+    }
+  }
+
+  // ============================================================================
+  // Selectable Snap Targets & Live Visual Snap Feedback (Issue #80)
+  // ============================================================================
+
+  /**
+   * Return the current user-selectable snap targets configuration.
+   */
+  getSnapTargets(): SnapTargetConfig {
+    return { ...this.snapTargets };
+  }
+
+  /**
+   * Update which snap targets (vertices, edges, midpoints, intersections, centers)
+   * are active. Safe to call while actively drawing.
+   */
+  setSnapTargets(targets: Partial<SnapTargetConfig>): SnapTargetConfig {
+    this.snapTargets = { ...this.snapTargets, ...targets };
+    this.hasCustomSnapConfig = true;
+    if (this.snappingEnabled) {
+      this.syncSelectableSnapPatch();
+    }
+    this.refreshSnapTargetsPanelInputs();
+    this.options.onSnapTargetsChange?.(
+      { ...this.snapTargets },
+      this.snapTolerance,
+    );
+    this.emitEvent("gm:snaptargetschange", {
+      targets: { ...this.snapTargets },
+      tolerance: this.snapTolerance,
+    });
+    return { ...this.snapTargets };
+  }
+
+  /**
+   * Toggle a single snap target type on or off. Safe to call while drawing.
+   */
+  toggleSnapTarget(
+    target: SnapTargetType,
+    enabled?: boolean,
+  ): SnapTargetConfig {
+    const nextValue = enabled !== undefined ? enabled : !this.snapTargets[target];
+    return this.setSnapTargets({ [target]: nextValue });
+  }
+
+  /**
+   * Return the configured snap pixel tolerance.
+   */
+  getSnapTolerance(): number {
+    return this.snapTolerance;
+  }
+
+  /**
+   * Set the snap pixel tolerance. Safe to call while drawing.
+   */
+  setSnapTolerance(tolerancePx: number): void {
+    if (!Number.isFinite(tolerancePx) || tolerancePx <= 0) return;
+    this.snapTolerance = tolerancePx;
+    this.hasCustomSnapConfig = true;
+    const helper = this.getGeomanSnappingHelper();
+    if (helper) {
+      applySnapHelperTolerance(helper, tolerancePx);
+    }
+    if (this.snappingEnabled) {
+      this.syncSelectableSnapPatch();
+    }
+    this.refreshSnapTargetsPanelInputs();
+    this.options.onSnapTargetsChange?.(
+      { ...this.snapTargets },
+      this.snapTolerance,
+    );
+    this.emitEvent("gm:snaptargetschange", {
+      targets: { ...this.snapTargets },
+      tolerance: this.snapTolerance,
+    });
+  }
+
+  /**
+   * Get the latest resolved snap preview match (including target type and label).
+   */
+  getCurrentSnapMatch(): SnapMatch | null {
+    return this.currentSnapMatch ? structuredClone(this.currentSnapMatch) : null;
+  }
+
+  /**
+   * Resolve the best snap target at a given geographic/screen point against
+   * current features, respecting selected targets and snap tolerance.
+   */
+  resolveSnapAtPoint(
+    lngLat: [number, number],
+    pointPx?: { x: number; y: number },
+  ): SnapMatch | null {
+    if (!this.snappingEnabled || !this.map || typeof this.map.project !== "function") {
+      return null;
+    }
+    const features = this.getFeatures().features;
+    const projected = pointPx ?? this.map.project(lngLat);
+    return findBestSnapTarget(
+      lngLat,
+      { x: projected.x, y: projected.y },
+      features,
+      (coord) => {
+        const p = this.map.project(coord);
+        return { x: p.x, y: p.y };
+      },
+      this.snapTargets,
+      this.snapTolerance,
+    );
+  }
+
+  /**
+   * Open, close, or toggle the floating snap-targets configuration panel.
+   * Opening or changing settings never interrupts an in-progress draw.
+   */
+  toggleSnapTargetsPanel(force?: boolean): void {
+    const shouldOpen =
+      force !== undefined ? force : !this.snapTargetsPanelEl;
+    if (!shouldOpen) {
+      this.closeSnapTargetsPanel();
+      return;
+    }
+    if (!this.container) return;
+    if (this.snapTargetsPanelEl) {
+      this.refreshSnapTargetsPanelInputs();
+      return;
+    }
+
+    const panel = document.createElement("div");
+    panel.className = `${CSS_PREFIX}-snap-panel`;
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-label", "Snap targets");
+    panel.addEventListener("mousedown", (e) => e.stopPropagation());
+    panel.addEventListener("click", (e) => e.stopPropagation());
+
+    const header = document.createElement("div");
+    header.className = `${CSS_PREFIX}-snap-panel-header`;
+    const title = document.createElement("span");
+    title.textContent = "Snap Targets";
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = `${CSS_PREFIX}-snap-panel-close`;
+    closeBtn.setAttribute("aria-label", "Close snap targets");
+    closeBtn.textContent = "×";
+    closeBtn.addEventListener("click", () => this.closeSnapTargetsPanel());
+    header.appendChild(title);
+    header.appendChild(closeBtn);
+    panel.appendChild(header);
+
+    const targetTypes: SnapTargetType[] = [
+      "vertex",
+      "edge",
+      "midpoint",
+      "intersection",
+      "center",
+    ];
+    for (const type of targetTypes) {
+      const row = document.createElement("label");
+      row.className = `${CSS_PREFIX}-snap-target-row`;
+
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.dataset.snapTarget = type;
+      checkbox.checked = this.snapTargets[type];
+      checkbox.addEventListener("change", () => {
+        this.toggleSnapTarget(type, checkbox.checked);
+      });
+
+      const swatch = document.createElement("span");
+      swatch.className = `${CSS_PREFIX}-snap-swatch ${CSS_PREFIX}-snap-swatch--${type}`;
+
+      const labelText = document.createElement("span");
+      labelText.textContent = SNAP_TARGET_LABELS[type];
+
+      row.appendChild(checkbox);
+      row.appendChild(swatch);
+      row.appendChild(labelText);
+      panel.appendChild(row);
+    }
+
+    const tolRow = document.createElement("div");
+    tolRow.className = `${CSS_PREFIX}-snap-tolerance-row`;
+    const tolLabel = document.createElement("label");
+    tolLabel.textContent = "Tolerance (px)";
+    const tolInput = document.createElement("input");
+    tolInput.type = "number";
+    tolInput.min = "1";
+    tolInput.max = "100";
+    tolInput.step = "1";
+    tolInput.value = String(this.snapTolerance);
+    tolInput.dataset.snapTolerance = "true";
+    tolInput.className = `${CSS_PREFIX}-snap-tolerance-input`;
+    tolInput.addEventListener("change", () => {
+      const parsed = Number(tolInput.value);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        this.setSnapTolerance(parsed);
+      } else {
+        tolInput.value = String(this.snapTolerance);
+      }
+    });
+    tolRow.appendChild(tolLabel);
+    tolRow.appendChild(tolInput);
+    panel.appendChild(tolRow);
+
+    this.container.appendChild(panel);
+    this.snapTargetsPanelEl = panel;
+    this.container
+      .querySelector<HTMLElement>('[data-helper="snap-targets"]')
+      ?.classList.add(`${CSS_PREFIX}-tool-button--active`);
+  }
+
+  closeSnapTargetsPanel(): void {
+    if (this.snapTargetsPanelEl) {
+      this.snapTargetsPanelEl.remove();
+      this.snapTargetsPanelEl = null;
+    }
+    this.container
+      ?.querySelector<HTMLElement>('[data-helper="snap-targets"]')
+      ?.classList.remove(`${CSS_PREFIX}-tool-button--active`);
+  }
+
+  private refreshSnapTargetsPanelInputs(): void {
+    if (!this.snapTargetsPanelEl) return;
+    const boxes = this.snapTargetsPanelEl.querySelectorAll<HTMLInputElement>(
+      "input[data-snap-target]",
+    );
+    boxes.forEach((box) => {
+      const key = box.dataset.snapTarget as SnapTargetType | undefined;
+      if (key && key in this.snapTargets) {
+        box.checked = this.snapTargets[key];
+      }
+    });
+    const tolInput = this.snapTargetsPanelEl.querySelector<HTMLInputElement>(
+      'input[data-snap-tolerance="true"]',
+    );
+    if (tolInput) {
+      tolInput.value = String(this.snapTolerance);
+    }
+  }
+
+  private getGeomanSnappingHelper(): SnapHelperLike | null {
+    return (
+      (
+        this.geoman as {
+          actionInstances?: { helper__snapping?: SnapHelperLike };
+        } | null
+      )?.actionInstances?.helper__snapping ?? null
+    );
+  }
+
+  private syncSelectableSnapPatch(): void {
+    if (!this.snappingEnabled || this.snapObserverRemoved) {
+      this.clearSelectableSnapPatch();
+      return;
+    }
+    const helper = this.getGeomanSnappingHelper();
+    if (!helper) {
+      this.clearSelectableSnapPatch();
+      return;
+    }
+    if (helper === this.patchedSelectableSnapHelper && this.detachSelectableSnap) {
+      applySnapHelperTolerance(helper, this.snapTolerance);
+      return;
+    }
+    this.clearSelectableSnapPatch();
+    const detach = attachSelectableSnapTargets(
+      helper,
+      (lngLat, point) => {
+        let pt: { x: number; y: number } | undefined;
+        if (Array.isArray(point) && typeof point[0] === "number" && typeof point[1] === "number") {
+          pt = { x: point[0], y: point[1] };
+        } else if (
+          point &&
+          typeof (point as unknown as { x?: unknown }).x === "number" &&
+          typeof (point as unknown as { y?: unknown }).y === "number"
+        ) {
+          pt = {
+            x: (point as unknown as { x: number }).x,
+            y: (point as unknown as { y: number }).y,
+          };
+        }
+        return this.resolveSnapAtPoint(lngLat, pt);
+      },
+      () => this.snapTolerance,
+      (match) => this.updateSnapFeedback(match),
+      () => this.snapTargets.vertex,
+    );
+    if (detach) {
+      this.detachSelectableSnap = detach;
+      this.patchedSelectableSnapHelper = helper;
+    }
+  }
+
+  private clearSelectableSnapPatch(): void {
+    this.detachSelectableSnap?.();
+    this.detachSelectableSnap = null;
+    this.patchedSelectableSnapHelper = null;
+  }
+
+  private setupSnapFeedbackHandler(): void {
+    if (!this.map || typeof this.map.on !== "function") return;
+    this.boundSnapPreviewMove = (e: MapMouseEvent) => {
+      if (
+        !this.options.showSnapFeedback ||
+        !this.snappingEnabled ||
+        !this.state.isDrawing
+      ) {
+        if (this.currentSnapMatch) {
+          this.updateSnapFeedback(null);
+        }
+        return;
+      }
+      const lngLat: [number, number] = [e.lngLat.lng, e.lngLat.lat];
+      const match = this.resolveSnapAtPoint(lngLat, {
+        x: e.point.x,
+        y: e.point.y,
+      });
+      this.updateSnapFeedback(match);
+    };
+    this.boundSnapPreviewLeave = () => {
+      this.updateSnapFeedback(null);
+    };
+    this.map.on("mousemove", this.boundSnapPreviewMove);
+    const mapContainer = this.map.getContainer?.();
+    if (mapContainer && typeof mapContainer.addEventListener === "function") {
+      mapContainer.addEventListener("mouseleave", this.boundSnapPreviewLeave);
+    }
+  }
+
+  private removeSnapFeedbackHandler(): void {
+    if (this.map && typeof this.map.off === "function") {
+      if (this.boundSnapPreviewMove) {
+        this.map.off("mousemove", this.boundSnapPreviewMove);
+      }
+    }
+    const mapContainer = this.map?.getContainer?.();
+    if (
+      mapContainer &&
+      typeof mapContainer.removeEventListener === "function" &&
+      this.boundSnapPreviewLeave
+    ) {
+      mapContainer.removeEventListener(
+        "mouseleave",
+        this.boundSnapPreviewLeave,
+      );
+    }
+    this.boundSnapPreviewMove = null;
+    this.boundSnapPreviewLeave = null;
+    if (this.snapFeedbackEl) {
+      this.snapFeedbackEl.remove();
+      this.snapFeedbackEl = null;
+    }
+    this.currentSnapMatch = null;
+  }
+
+  private updateSnapFeedback(match: SnapMatch | null): void {
+    const prevKey = this.currentSnapMatch
+      ? `${this.currentSnapMatch.targetType}:${this.currentSnapMatch.coordinate[0]},${this.currentSnapMatch.coordinate[1]}`
+      : "";
+    const nextKey = match
+      ? `${match.targetType}:${match.coordinate[0]},${match.coordinate[1]}`
+      : "";
+    this.currentSnapMatch = match;
+
+    if (this.options.showSnapFeedback && this.map) {
+      if (match && typeof this.map.project === "function") {
+        const el = this.ensureSnapFeedbackElement();
+        if (el) {
+          const px = this.map.project(match.coordinate);
+          el.style.left = `${px.x}px`;
+          el.style.top = `${px.y}px`;
+          el.className = `${CSS_PREFIX}-snap-feedback ${CSS_PREFIX}-snap-feedback--visible ${CSS_PREFIX}-snap-feedback--${match.targetType}`;
+          el.dataset.snapTargetType = match.targetType;
+          const badge = el.querySelector<HTMLElement>(
+            `.${CSS_PREFIX}-snap-badge`,
+          );
+          if (badge) {
+            badge.textContent = match.label;
+          }
+        }
+      } else if (this.snapFeedbackEl) {
+        this.snapFeedbackEl.className = `${CSS_PREFIX}-snap-feedback`;
+        delete this.snapFeedbackEl.dataset.snapTargetType;
+      }
+    }
+
+    if (prevKey !== nextKey && typeof this.map?.getContainer === "function") {
+      this.emitEvent("gm:snapfeedback", match ? structuredClone(match) : null);
+    }
+  }
+
+  private ensureSnapFeedbackElement(): HTMLDivElement | null {
+    if (this.snapFeedbackEl) return this.snapFeedbackEl;
+    const mapContainer = this.map?.getContainer?.();
+    if (!mapContainer) return null;
+    const el = document.createElement("div");
+    el.className = `${CSS_PREFIX}-snap-feedback`;
+    el.setAttribute("aria-live", "polite");
+    const marker = document.createElement("span");
+    marker.className = `${CSS_PREFIX}-snap-marker`;
+    const badge = document.createElement("span");
+    badge.className = `${CSS_PREFIX}-snap-badge`;
+    el.appendChild(marker);
+    el.appendChild(badge);
+    mapContainer.appendChild(el);
+    this.snapFeedbackEl = el;
+    return el;
   }
 
   private applyGeomanSnappingMode(): void {
@@ -6704,13 +7176,19 @@ export class GeoEditor implements IControl {
         (event as { feature?: unknown }).feature,
       );
       const eventAction = (event as { action?: string }).action ?? "";
-      if (eventAction === "mode_end") this.updateSnap(null);
+      if (eventAction === "mode_end") {
+        this.updateSnap(null);
+        this.updateSnapFeedback(null);
+      }
       if (
         eventAction === "mode_start" ||
         eventAction === "start" ||
         eventAction === "update"
       ) {
         enhanceLineAndPolygonDrawing(this.geoman);
+        if (this.state.isDrawing || this.hasCustomSnapConfig) {
+          this.syncSelectableSnapPatch();
+        }
       }
 
       // Handle feature creation

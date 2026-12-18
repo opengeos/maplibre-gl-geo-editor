@@ -63,6 +63,10 @@ export type {
   EditableLayer,
   LayerSaveResult,
   LayerLockChangeEvent,
+  // Selectable snap target types
+  SnapTargetType,
+  SnapTargetConfig,
+  SnapMatch,
 } from "./lib/core/types";
 
 // Feature exports
